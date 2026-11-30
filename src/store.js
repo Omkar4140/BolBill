@@ -30,6 +30,9 @@ function buildDefaultStore() {
     preferences: {},
     customItems: [],
     shopProfile: { ...DEFAULT_SHOP_PROFILE },
+    sampleLoaded: false,
+    sampleUdhaar: {},
+    sampleBackup: null,
   };
 }
 
@@ -92,6 +95,9 @@ export function loadStore() {
         ...DEFAULT_SHOP_PROFILE,
         ...(parsed.shopProfile && typeof parsed.shopProfile === 'object' ? parsed.shopProfile : {}),
       },
+      sampleLoaded: Boolean(parsed.sampleLoaded),
+      sampleUdhaar: parsed.sampleUdhaar && typeof parsed.sampleUdhaar === 'object' ? parsed.sampleUdhaar : {},
+      sampleBackup: parsed.sampleBackup && typeof parsed.sampleBackup === 'object' ? parsed.sampleBackup : null,
     };
   } catch {
     return defaults;
@@ -435,3 +441,177 @@ export function cashBookToCsv(cashBook) {
   });
   return [header, ...rows].join('\n');
 }
+
+// ── Sample shop data (marked with isSample: true for clean removal) ──────────
+
+function daysAgoIso(daysAgo, hour, minute) {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - daysAgo);
+  d.setUTCHours(hour, minute, 0, 0);
+  return d.toISOString();
+}
+
+function makeSampleLine(id, qty) {
+  const cat = CATALOGUE.find((c) => c.id === id) || CATALOGUE[0];
+  return {
+    id: cat.id,
+    name: cat.english,
+    hindi: cat.hindi,
+    marathi: cat.marathi,
+    emoji: cat.emoji,
+    qty,
+    unit: cat.unit,
+    price: cat.price ?? 50,
+    subtotal: Math.round(qty * (cat.price ?? 50) * 100) / 100,
+  };
+}
+
+/**
+ * Remove only sample sales, sample repayments, and sample udhaar deltas.
+ * Preserves all real user sales, repayments, stock, prices, and shop profile.
+ */
+export function clearSampleData(store) {
+  const realSales = (store.salesLog || []).filter((s) => !s.isSample);
+  const realPayments = (store.payments || []).filter((p) => !p.isSample);
+  const nextUdhaar = { ...(store.udhaarLedger || {}) };
+
+  for (const [cust, sampleAmt] of Object.entries(store.sampleUdhaar || {})) {
+    const cur = Number(nextUdhaar[cust]) || 0;
+    const updated = Math.max(0, Math.round((cur - Number(sampleAmt || 0)) * 100) / 100);
+    const hasRealActivity =
+      realSales.some((s) => s.paymentMode === 'udhaar' && (s.customer || '').trim().toLowerCase() === cust.toLowerCase()) ||
+      realPayments.some((p) => (p.customer || '').trim().toLowerCase() === cust.toLowerCase());
+    if (updated === 0 && !hasRealActivity) {
+      delete nextUdhaar[cust];
+    } else {
+      nextUdhaar[cust] = updated;
+    }
+  }
+
+  const backup = store.sampleBackup;
+  const nextStock = { ...(store.stock || {}) };
+  if (backup?.stock) {
+    for (const [id, prevVal] of Object.entries(backup.stock)) {
+      nextStock[id] = prevVal;
+    }
+  }
+  const nextProfile = backup?.shopProfile
+    ? { ...DEFAULT_SHOP_PROFILE, ...backup.shopProfile }
+    : (store.sampleLoaded ? { ...DEFAULT_SHOP_PROFILE } : store.shopProfile);
+
+  const next = {
+    ...store,
+    stock: nextStock,
+    shopProfile: nextProfile,
+    salesLog: realSales,
+    payments: realPayments,
+    udhaarLedger: nextUdhaar,
+    sampleLoaded: false,
+    sampleUdhaar: {},
+    sampleBackup: null,
+  };
+  saveStore(next);
+  return next;
+}
+
+/**
+ * Load demo/sample shop data:
+ * - shop name & address in shopProfile
+ * - 12 sales over the last 2 days (cash & udhaar)
+ * - 3 udhaar customers with dues (Ramesh, Suresh, Sunita)
+ * - 2 low-stock items (< 5)
+ * - 1 udhaar repayment
+ */
+export function loadSampleData(store) {
+  const base = clearSampleData(store);
+
+  const specs = [
+    // Today (6 sales: 4 cash, 2 udhaar)
+    { days: 0, h: 4, m: 15, mode: 'cash', cust: null, lines: [['atta', 2], ['tel-fortune', 1], ['parle-g', 2]] },
+    { days: 0, h: 5, m: 10, mode: 'udhaar', cust: 'Ramesh', lines: [['rice', 3], ['toor-dal', 1]] },
+    { days: 0, h: 6, m: 25, mode: 'cash', cust: null, lines: [['maggi', 4], ['milk', 2], ['eggs', 1]] },
+    { days: 0, h: 7, m: 40, mode: 'udhaar', cust: 'Sunita', lines: [['chai-patti', 0.5], ['sugar', 2]] },
+    { days: 0, h: 9, m: 5, mode: 'cash', cust: null, lines: [['surf-excel', 1], ['lux-soap', 3]] },
+    { days: 0, h: 10, m: 30, mode: 'cash', cust: null, lines: [['biscuit-goodday', 2], ['colgate', 1]] },
+    // Yesterday (6 sales: 3 cash, 3 udhaar)
+    { days: 1, h: 4, m: 30, mode: 'udhaar', cust: 'Suresh', lines: [['tel-saffola', 1], ['atta', 5]] },
+    { days: 1, h: 6, m: 0, mode: 'cash', cust: null, lines: [['poha', 2], ['namak', 2]] },
+    { days: 1, h: 8, m: 20, mode: 'udhaar', cust: 'Ramesh', lines: [['maggi', 6], ['parle-monaco', 2]] },
+    { days: 1, h: 9, m: 45, mode: 'udhaar', cust: 'Sunita', lines: [['rice', 5], ['sugar', 1]] },
+    { days: 1, h: 11, m: 15, mode: 'cash', cust: null, lines: [['besan', 1], ['haldi', 1]] },
+    { days: 1, h: 12, m: 40, mode: 'udhaar', cust: 'Suresh', lines: [['chai-patti', 1], ['toor-dal', 2]] },
+  ];
+
+  const sampleSales = specs.map((sp, idx) => {
+    const items = sp.lines.map(([id, qty]) => makeSampleLine(id, qty));
+    const total = Math.round(items.reduce((sum, it) => sum + it.subtotal, 0) * 100) / 100;
+    return {
+      id: `sample-bill-${idx + 1}`,
+      timestamp: daysAgoIso(sp.days, sp.h, sp.m),
+      items,
+      total,
+      paymentMode: sp.mode,
+      customer: sp.cust,
+      phone: null,
+      isSample: true,
+    };
+  });
+
+  // 1 udhaar repayment
+  const samplePayments = [
+    { id: 'sample-pay-1', customer: 'Ramesh', amount: 200, timestamp: daysAgoIso(0, 8, 10), isSample: true },
+  ];
+
+  const sampleUdhaar = {};
+  for (const s of sampleSales) {
+    if (s.paymentMode === 'udhaar' && s.customer) {
+      sampleUdhaar[s.customer] = Math.round(((sampleUdhaar[s.customer] ?? 0) + s.total) * 100) / 100;
+    }
+  }
+  for (const p of samplePayments) {
+    sampleUdhaar[p.customer] = Math.max(0, Math.round(((sampleUdhaar[p.customer] ?? 0) - p.amount) * 100) / 100);
+  }
+
+  const nextUdhaar = { ...(base.udhaarLedger || {}) };
+  for (const [cust, amt] of Object.entries(sampleUdhaar)) {
+    nextUdhaar[cust] = Math.round(((nextUdhaar[cust] ?? 0) + amt) * 100) / 100;
+  }
+
+  const nextSales = [...sampleSales, ...(base.salesLog || [])]
+    .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+  const nextPayments = [...samplePayments, ...(base.payments || [])]
+    .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+
+  const sampleBackup = {
+    shopProfile: { ...(base.shopProfile || DEFAULT_SHOP_PROFILE) },
+    stock: {
+      atta: base.stock?.atta ?? 20,
+      sugar: base.stock?.sugar ?? 20,
+    },
+  };
+
+  const next = {
+    ...base,
+    stock: {
+      ...(base.stock || {}),
+      atta: 3,
+      sugar: 2,
+    },
+    shopProfile: {
+      ...(base.shopProfile || DEFAULT_SHOP_PROFILE),
+      shopName: 'श्री लक्ष्मी किराणा स्टोअर्स',
+      address: 'गांधी चौक, मुख्य बाजार, पुणे',
+    },
+    salesLog: nextSales,
+    payments: nextPayments,
+    udhaarLedger: nextUdhaar,
+    sampleLoaded: true,
+    sampleUdhaar,
+    sampleBackup,
+  };
+  saveStore(next);
+  return next;
+}
+
+export const loadDemoData = loadSampleData;
+export const clearDemoData = clearSampleData;

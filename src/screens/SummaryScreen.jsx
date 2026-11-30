@@ -12,6 +12,8 @@ import {
   getCustomerLedgerDetails,
   recordUdhaarPayment,
   cashBookToCsv,
+  loadDemoData,
+  clearDemoData,
 } from '../store.js';
 
 function getItemLabel(item, lang) {
@@ -382,6 +384,26 @@ export default function SummaryScreen({
           )}
         </div>
       )}
+
+      <div className="pt-2 text-center">
+        {store.sampleLoaded ? (
+          <button
+            type="button"
+            onClick={() => setStore((prev) => clearDemoData(prev))}
+            className="text-[18px] font-bold text-red-700 underline cursor-pointer"
+          >
+            Clear demo data
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setStore((prev) => loadDemoData(prev))}
+            className="text-[18px] font-bold text-slate-700 underline cursor-pointer"
+          >
+            Load demo data
+          </button>
+        )}
+      </div>
     </section>
   );
 }

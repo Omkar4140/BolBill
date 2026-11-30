@@ -1,9 +1,17 @@
 /**
- * HoldToTalkButton.jsx — pointer-captured hold-to-talk mic button + Spacebar hold.
- * Prevents mobile context menu, text selection, and scroll cancellation.
+ * HoldToTalkButton.jsx — pointer-captured round hold-to-talk mic button + Spacebar hold.
+ * Uses the standard Material "mic" inline SVG with pulsing ring while recording.
  */
 import { useEffect, useRef } from 'react';
 import { getStrings } from '../i18n.js';
+
+export function MicSvg({ className = 'w-8 h-8' }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} fill="currentColor" aria-hidden="true">
+      <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z" />
+    </svg>
+  );
+}
 
 export default function HoldToTalkButton({
   lang,
@@ -14,6 +22,10 @@ export default function HoldToTalkButton({
   const t = getStrings(lang);
   const btnRef = useRef(null);
   const spaceHeldRef = useRef(false);
+
+  const listeningLabel =
+    lang === 'mr' ? 'ऐकत आहे...' : lang === 'hi' ? 'सुन रहा हूँ...' : 'Sun raha hoon...';
+  const captionText = isListening ? listeningLabel : t.billing.holdToTalk;
 
   useEffect(() => {
     function isTypingTarget(target) {
@@ -100,33 +112,40 @@ export default function HoldToTalkButton({
   }
 
   return (
-    <button
-      ref={btnRef}
-      type="button"
-      onPointerDown={onPointerDown}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerCancel}
-      onPointerLeave={onPointerLeave}
-      onContextMenu={(e) => e.preventDefault()}
-      aria-pressed={isListening}
-      style={{
-        touchAction: 'none',
-        userSelect: 'none',
-        WebkitUserSelect: 'none',
-        WebkitTouchCallout: 'none',
-      }}
-      className={`w-full min-h-[76px] px-5 py-4 rounded-2xl border-2 border-slate-950 font-black text-[22px] flex items-center justify-center gap-3 cursor-pointer touch-none select-none transition-colors ${
-        isListening
-          ? 'bg-red-600 text-white animate-pulse'
-          : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-      }`}
-    >
-      <span aria-hidden="true">{isListening ? '🔴' : '🎤'}</span>
-      <span>
-        {isListening
-          ? (lang === 'mr' ? 'ऐकत आहे...' : lang === 'hi' ? 'सुन रहा हूँ...' : 'Sun raha hoon...')
-          : t.billing.holdToTalk}
+    <div className="flex flex-col items-center justify-center gap-2 py-1">
+      <button
+        ref={btnRef}
+        type="button"
+        onPointerDown={onPointerDown}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerCancel}
+        onPointerLeave={onPointerLeave}
+        onContextMenu={(e) => e.preventDefault()}
+        aria-label={captionText}
+        aria-pressed={isListening}
+        style={{
+          touchAction: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
+          WebkitTouchCallout: 'none',
+        }}
+        className={`relative w-20 h-20 min-w-[64px] min-h-[64px] rounded-full border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer touch-none select-none shadow-md transition-colors ${
+          isListening
+            ? 'bg-red-600 ring-4 ring-red-300'
+            : 'bg-slate-950 hover:bg-slate-800'
+        }`}
+      >
+        {isListening && (
+          <span
+            aria-hidden="true"
+            className="absolute inset-0 rounded-full bg-red-500/50 animate-ping"
+          />
+        )}
+        <MicSvg className="relative z-10 w-9 h-9 text-white" />
+      </button>
+      <span className="text-[18px] font-bold text-slate-900 text-center">
+        {captionText}
       </span>
-    </button>
+    </div>
   );
 }

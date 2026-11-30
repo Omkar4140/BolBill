@@ -18,6 +18,7 @@ import {
   restockItem, updateItemPrice, addCustomItemToStore,
   recordChoicePreference, getTodaySummary, getCustomerBuyAgain,
   recordUdhaarPayment, getCashBook, findCustomerKey,
+  loadSampleData, clearSampleData,
 } from '../store.js';
 import { buildReceiptLink, buildShareMessage } from '../logic/receipt.js';
 import { getStrings } from '../i18n.js';
@@ -886,6 +887,32 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     }
   }, [shareInfo, lang]);
 
+  const loadSampleShopData = useCallback(() => {
+    const nextStore = loadSampleData(storeRef.current);
+    setStore(nextStore);
+    storeRef.current = nextStore;
+    setInfoMsg(
+      lang === 'mr'
+        ? 'नमुना दुकान डेटा लोड झाला!'
+        : lang === 'hi'
+          ? 'सैंपल दुकान डेटा लोड हो गया!'
+          : 'Sample shop data loaded (12 bills)!'
+    );
+  }, [lang, setStore]);
+
+  const resetSampleShopData = useCallback(() => {
+    const nextStore = clearSampleData(storeRef.current);
+    setStore(nextStore);
+    storeRef.current = nextStore;
+    setInfoMsg(
+      lang === 'mr'
+        ? 'नमुना डेटा काढला.'
+        : lang === 'hi'
+          ? 'सैंपल डेटा हटाया गया।'
+          : 'Sample data removed.'
+    );
+  }, [lang, setStore]);
+
   return {
     bill,
     heardText,
@@ -899,6 +926,9 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     whatsappUrl,
     shareInfo,
     shareReceipt,
+    hasSampleData: Boolean(store.sampleLoaded),
+    loadSampleShopData,
+    resetSampleShopData,
     demoStepLabel: `Demo ${demoIndex}/${DEMO_SENTENCES.length}`,
     handleText,
     confirmBill,

@@ -11,6 +11,8 @@ import {
   getCashBook,
   getCustomerLedgerDetails,
   cashBookToCsv,
+  loadSampleData,
+  clearSampleData,
 } from './store.js';
 
 describe('store cash book & udhaar ledger maths', () => {
@@ -88,5 +90,48 @@ describe('store cash book & udhaar ledger maths', () => {
     assert.ok(csv.startsWith('Time,Type,Customer,Amount,Running Total'));
     assert.ok(csv.includes('walk-in,160,160'));
     assert.ok(csv.includes('Ramesh,200,360'));
+  });
+
+  it('loadSampleData adds 12 sales & 3 customers with repayments, and clearSampleData removes ONLY sample data', () => {
+    let store = loadStore();
+
+    // Create a real user sale & udhaar before loading sample data
+    ({ store } = recordSale(store, {
+      items: [{ id: 'atta', name: 'Atta', qty: 1, unit: 'kg', price: 45, subtotal: 45 }],
+      total: 45,
+      paymentMode: 'udhaar',
+      customer: 'Mohan',
+    }));
+    ({ store } = recordSale(store, {
+      items: [{ id: 'sugar', name: 'Sugar', qty: 2, unit: 'kg', price: 46, subtotal: 92 }],
+      total: 92,
+      paymentMode: 'udhaar',
+      customer: 'Ramesh',
+    }));
+
+    const withSample = loadSampleData(store);
+    assert.equal(withSample.sampleLoaded, true);
+    assert.equal(withSample.salesLog.length, 14); // 2 real + 12 sample
+    assert.equal(withSample.payments.length, 1);
+    assert.equal(withSample.stock.atta, 3);
+    assert.equal(withSample.stock.sugar, 2);
+    assert.equal(withSample.shopProfile.shopName, 'श्री लक्ष्मी किराणा स्टोअर्स');
+    assert.ok(withSample.shopProfile.address.length > 0);
+    assert.ok(withSample.udhaarLedger.Ramesh > 92);
+    assert.ok(withSample.udhaarLedger.Suresh > 0);
+    assert.ok(withSample.udhaarLedger.Sunita > 0);
+    assert.equal(withSample.udhaarLedger.Mohan, 45);
+
+    const reset = clearSampleData(withSample);
+    assert.equal(reset.sampleLoaded, false);
+    assert.equal(reset.salesLog.length, 2);
+    assert.equal(reset.payments.length, 0);
+    assert.equal(reset.stock.atta, 19);
+    assert.equal(reset.stock.sugar, 18);
+    assert.equal(reset.shopProfile.shopName, 'My Kirana Store');
+    assert.equal(reset.udhaarLedger.Mohan, 45);
+    assert.equal(reset.udhaarLedger.Ramesh, 92);
+    assert.equal(reset.udhaarLedger.Suresh, undefined);
+    assert.equal(reset.udhaarLedger.Sunita, undefined);
   });
 });

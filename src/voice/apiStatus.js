@@ -1,15 +1,18 @@
 /**
  * apiStatus.js — fetches GET /api/status once and caches capabilities,
- * plus an optional ?debug=1 event log store for on-phone diagnostics.
+ * tracks per-day Sarvam STT/TTS usage in localStorage, and stores ?debug=1 logs.
  */
 
 const DEFAULT_STATUS = { stt: false, tts: false, llm: false };
+const USAGE_KEY = 'bolbill_usage_v1';
+const STT_COOLDOWN_KEY = 'bolbill_stt_cooldown_until';
 
 let cachedStatus = null;
 let inflightPromise = null;
 let lastStatusCode = null;
 let lastRouteCodes = {};
 let lastPath = 'unknown';
+let lastSttModel = '';
 
 const MAX_LOGS = 60;
 const debugLogs = [];
@@ -23,6 +26,54 @@ function notifyListeners() {
       // ignore listener errors
     }
   }
+}
+
+function todayKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function getDailyUsage() {
+  const today = todayKey();
+  const empty = { date: today, sttSeconds: 0, ttsChars: 0 };
+  try {
+    if (typeof localStorage === 'undefined') return empty;
+    const parsed = JSON.parse(localStorage.getItem(USAGE_KEY) || '{}');
+    if (parsed.date !== today) return empty;
+    return {
+      date: today,
+      sttSeconds: Number(parsed.sttSeconds) || 0,
+      ttsChars: Number(parsed.ttsChars) || 0,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function saveDailyUsage(usage) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(USAGE_KEY, JSON.stringify(usage));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  notifyListeners();
+}
+
+export function recordSttSeconds(seconds) {
+  const sec = Math.max(0, Number(seconds) || 0);
+  if (!sec) return;
+  const cur = getDailyUsage();
+  cur.sttSeconds = Math.round((cur.sttSeconds + sec) * 10) / 10;
+  saveDailyUsage(cur);
+}
+
+export function recordTtsChars(chars) {
+  const count = Math.max(0, Math.round(Number(chars) || 0));
+  if (!count) return;
+  const cur = getDailyUsage();
+  cur.ttsChars += count;
+  saveDailyUsage(cur);
 }
 
 export function isDebugEnabled() {
@@ -48,6 +99,12 @@ export function setDebugPath(path) {
   logDebug('path', path);
 }
 
+export function setLastSttModel(model) {
+  lastSttModel = model || '';
+  if (model) logDebug('stt-model', model);
+  notifyListeners();
+}
+
 export function recordApiCode(route, code) {
   lastRouteCodes = { ...lastRouteCodes, [route]: code };
   logDebug('api', `${route} -> HTTP ${code}`);
@@ -64,12 +121,16 @@ export function subscribeDebug(fn) {
 }
 
 export function getDebugSnapshot() {
-  let sttFailedFlag = false;
+  let cooldownRemainingSec = 0;
   try {
-    sttFailedFlag = typeof sessionStorage !== 'undefined' &&
-      sessionStorage.getItem('bolbill_stt_failed') === '1';
+    if (typeof sessionStorage !== 'undefined') {
+      const until = Number(sessionStorage.getItem(STT_COOLDOWN_KEY) || 0);
+      if (until > Date.now()) {
+        cooldownRemainingSec = Math.ceil((until - Date.now()) / 1000);
+      }
+    }
   } catch {
-    sttFailedFlag = false;
+    cooldownRemainingSec = 0;
   }
   return {
     status: cachedStatus ?? DEFAULT_STATUS,
@@ -77,7 +138,9 @@ export function getDebugSnapshot() {
     statusCode: lastStatusCode,
     routeCodes: lastRouteCodes,
     lastPath,
-    sttFailedFlag,
+    lastSttModel,
+    cooldownRemainingSec,
+    usage: getDailyUsage(),
     logs: [...debugLogs],
   };
 }
@@ -128,12 +191,13 @@ export async function fetchApiStatus() {
   return inflightPromise;
 }
 
-/** Reset cached status (for unit tests). */
+/** Reset cached status & logs (for unit tests). */
 export function _resetApiStatusForTests(mockStatus = null) {
   cachedStatus = mockStatus;
   inflightPromise = null;
   lastStatusCode = null;
   lastRouteCodes = {};
   lastPath = 'unknown';
+  lastSttModel = '';
   debugLogs.length = 0;
 }

@@ -1,12 +1,13 @@
 /**
- * speak.js — text-to-speech wrapper.
+ * speak.js — text-to-speech wrapper with cost control and audio caching.
  *
- * speak(text, lang) → Promise<{ usedFallback: boolean }>
- *   Resolves only AFTER speech finishes playing (onend/onended) or errors out,
- *   so hands-free auto-listening never starts while the app is speaking.
+ * - Uses Sarvam TTS only for replies under 150 characters; longer replies use browser TTS.
+ * - Caches Sarvam WAV audio by (lang + text) in memory and the browser Cache API.
+ * - Tracks characters sent to /api/tts per day in localStorage.
+ * - Resolves its Promise after playback finishes (or on error).
  */
 
-import { fetchApiStatus, recordApiCode } from './apiStatus.js';
+import { fetchApiStatus, recordApiCode, recordTtsChars, logDebug } from './apiStatus.js';
 
 const LANG_CODE = {
   hi: 'hi-IN',
@@ -14,7 +15,12 @@ const LANG_CODE = {
   hinglish: 'hi-IN',
 };
 
-// Cached once /api/tts returns 503 or /api/status reports tts:false.
+const MAX_SARVAM_TTS_CHARS = 150;
+const TTS_CACHE_NAME = 'bolbill-tts-v1';
+
+// In-memory audio cache: Map<string, ArrayBuffer>
+const memoryTtsCache = new Map();
+
 let serverTtsUnavailable = false;
 let activeAudio = null;
 let pendingResolve = null;
@@ -46,14 +52,89 @@ export function cancelSpeech() {
   settlePending({ usedFallback: false });
 }
 
+function cacheRequestUrl(key) {
+  return `https://bolbill.local/__tts_cache__/${encodeURIComponent(key)}`;
+}
+
+async function readCachedAudio(key) {
+  if (memoryTtsCache.has(key)) {
+    return memoryTtsCache.get(key);
+  }
+  try {
+    if (typeof caches !== 'undefined') {
+      const cache = await caches.open(TTS_CACHE_NAME);
+      const match = await cache.match(cacheRequestUrl(key));
+      if (match) {
+        const buf = await match.arrayBuffer();
+        if (buf.byteLength) {
+          memoryTtsCache.set(key, buf);
+          return buf;
+        }
+      }
+    }
+  } catch {
+    // Cache API unavailable
+  }
+  return null;
+}
+
+async function writeCachedAudio(key, arrayBuf) {
+  memoryTtsCache.set(key, arrayBuf);
+  try {
+    if (typeof caches !== 'undefined') {
+      const cache = await caches.open(TTS_CACHE_NAME);
+      await cache.put(
+        cacheRequestUrl(key),
+        new Response(arrayBuf.slice(0), { headers: { 'Content-Type': 'audio/wav' } })
+      );
+    }
+  } catch {
+    // ignore Cache API write failures
+  }
+}
+
+function playAudioBuffer(arrayBuf) {
+  const blob = new Blob([arrayBuf], { type: 'audio/wav' });
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  activeAudio = audio;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (activeAudio === audio) activeAudio = null;
+      URL.revokeObjectURL(url);
+      resolve(ok);
+    };
+    audio.addEventListener('ended', () => done(true), { once: true });
+    audio.addEventListener('error', () => done(false), { once: true });
+    audio.play().catch(() => done(false));
+  });
+}
+
 // ── Sarvam TTS attempt ───────────────────────────────────────────────────────
 
 async function tryServerTTS(text, lang) {
   if (typeof window === 'undefined' || serverTtsUnavailable) return false;
+  if (text.length >= MAX_SARVAM_TTS_CHARS) {
+    logDebug('tts-skip', `len=${text.length} >= ${MAX_SARVAM_TTS_CHARS}, using browser TTS`);
+    return false;
+  }
+
   const status = await fetchApiStatus();
   if (!status.tts) return false;
 
+  const cacheKey = `${lang}:${text}`;
+  const cachedBuf = await readCachedAudio(cacheKey);
+  if (cachedBuf) {
+    logDebug('tts-cache-hit', `${text.length} chars`);
+    return playAudioBuffer(cachedBuf);
+  }
+
   try {
+    recordTtsChars(text.length);
     const res = await fetch('/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -69,24 +150,8 @@ async function tryServerTTS(text, lang) {
     const arrayBuf = await res.arrayBuffer();
     if (!arrayBuf.byteLength) return false;
 
-    const blob = new Blob([arrayBuf], { type: 'audio/wav' });
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    activeAudio = audio;
-
-    return await new Promise((resolve) => {
-      let settled = false;
-      const done = (ok) => {
-        if (settled) return;
-        settled = true;
-        if (activeAudio === audio) activeAudio = null;
-        URL.revokeObjectURL(url);
-        resolve(ok);
-      };
-      audio.addEventListener('ended', () => done(true), { once: true });
-      audio.addEventListener('error', () => done(false), { once: true });
-      audio.play().catch(() => done(false));
-    });
+    await writeCachedAudio(cacheKey, arrayBuf);
+    return await playAudioBuffer(arrayBuf);
   } catch {
     return false;
   }
@@ -138,7 +203,6 @@ function browserSpeak(text, lang) {
     };
     pendingResolve = finish;
 
-    // Chrome safety timer in case speechSynthesis never fires onend/onerror
     const safetyMs = Math.max(4000, Math.min(18000, text.length * 160));
     const safetyTimer = setTimeout(finish, safetyMs);
 
@@ -169,7 +233,6 @@ function browserSpeak(text, lang) {
 
     if (window.speechSynthesis.getVoices().length === 0) {
       window.speechSynthesis.addEventListener('voiceschanged', doSpeak, { once: true });
-      // Don't hang if voiceschanged never fires
       setTimeout(doSpeak, 150);
     } else {
       doSpeak();
@@ -191,4 +254,10 @@ export async function speak(text, lang) {
   if (serverOk) return { usedFallback: false };
 
   return browserSpeak(text, lang);
+}
+
+/** Clear in-memory TTS cache (for unit tests). */
+export function _clearTtsCacheForTests() {
+  memoryTtsCache.clear();
+  serverTtsUnavailable = false;
 }

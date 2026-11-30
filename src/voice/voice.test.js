@@ -4,10 +4,10 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { statusHandler } from '../../lib/handlers.js';
-import { _resetApiStatusForTests } from './apiStatus.js';
+import { statusHandler, sttHandler, ttsHandler } from '../../lib/handlers.js';
+import { _resetApiStatusForTests, getDailyUsage } from './apiStatus.js';
 import { transcribe, listenAuto } from './transcribe.js';
-import { speak } from './speak.js';
+import { speak, _clearTtsCacheForTests } from './speak.js';
 
 function createSessionStorageMock() {
   const store = new Map();
@@ -37,14 +37,102 @@ describe('statusHandler', () => {
   });
 });
 
+describe('sttHandler & ttsHandler model config and fallback', () => {
+  const origFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  it('sttHandler retries once with SARVAM_STT_MODEL_FALLBACK on 402/429 quota error and returns model used', async () => {
+    const modelsSent = [];
+    const modesSent = [];
+    globalThis.fetch = async (_url, init) => {
+      modelsSent.push(init.body.get('model'));
+      modesSent.push(init.body.get('mode'));
+      if (modelsSent.length === 1) {
+        return {
+          ok: false,
+          status: 402,
+          text: async () => JSON.stringify({ code: 'insufficient_quota_error', message: 'Quota exceeded' }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ transcript: 'do kilo atta', language_code: 'hi-IN' }),
+      };
+    };
+
+    const res = await sttHandler(
+      { audio: 'dGVzdA==', mimeType: 'audio/webm;codecs=opus', lang: 'hinglish', durationMs: 2000 },
+      {
+        SARVAM_API_KEY: 'my-secret-sarvam-key',
+        SARVAM_STT_MODEL: 'saaras:v4',
+        SARVAM_STT_MODEL_FALLBACK: 'saaras:v3',
+      }
+    );
+
+    assert.equal(res.status, 200);
+    assert.deepEqual(modelsSent, ['saaras:v4', 'saaras:v3']);
+    assert.deepEqual(modesSent, ['codemix', 'codemix']);
+    assert.equal(res.body.transcript, 'do kilo atta');
+    assert.equal(res.body.model, 'saaras:v3');
+    assert.equal(JSON.stringify(res).includes('my-secret'), false);
+  });
+
+  it('sttHandler returns short non-secret error reason on failure', async () => {
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      text: async () => JSON.stringify({ message: 'Too many requests' }),
+    });
+
+    const res = await sttHandler(
+      { audio: 'dGVzdA==', lang: 'hi' },
+      { SARVAM_API_KEY: 'top-secret-key' }
+    );
+
+    assert.equal(res.status, 429);
+    assert.equal(res.body.status, 429);
+    assert.ok(res.body.error.includes('429'));
+    assert.ok(res.body.error.includes('Too many requests'));
+    assert.equal(JSON.stringify(res).includes('top-secret-key'), false);
+  });
+
+  it('ttsHandler uses SARVAM_TTS_MODEL env and target_language_code', async () => {
+    let sentBody = null;
+    globalThis.fetch = async (_url, init) => {
+      sentBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ audios: [Buffer.from('RIFFtest').toString('base64')] }),
+      };
+    };
+
+    const res = await ttsHandler(
+      { text: 'बिल बन गया।', lang: 'mr' },
+      { SARVAM_API_KEY: 'secret', SARVAM_TTS_MODEL: 'bulbul:v4-flash' }
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(sentBody.model, 'bulbul:v4-flash');
+    assert.equal(sentBody.target_language_code, 'mr-IN');
+    assert.equal(sentBody.speaker, 'shubh_enhi_ads');
+  });
+});
+
 describe('transcribe single-path & Web Speech behavior', () => {
   const origWindow = globalThis.window;
   const origNav = globalThis.navigator;
   const origSession = globalThis.sessionStorage;
+  const origLocal = globalThis.localStorage;
   const origFetch = globalThis.fetch;
 
   let instances;
   let mediaRecorderCreated;
+  let lastGumConstraints;
 
   class MockSpeechRecognition {
     constructor() {
@@ -79,6 +167,7 @@ describe('transcribe single-path & Web Speech behavior', () => {
     }
     stop() {
       this.state = 'inactive';
+      this.ondataavailable?.({ data: new Blob(['audio-bytes'], { type: 'audio/webm' }) });
       this.onstop?.();
     }
     static isTypeSupported() {
@@ -89,7 +178,10 @@ describe('transcribe single-path & Web Speech behavior', () => {
   beforeEach(() => {
     instances = [];
     mediaRecorderCreated = 0;
+    lastGumConstraints = null;
     globalThis.sessionStorage = createSessionStorageMock();
+    globalThis.localStorage = createSessionStorageMock();
+    _clearTtsCacheForTests();
     globalThis.window = {
       SpeechRecognition: MockSpeechRecognition,
       MediaRecorder: MockMediaRecorder,
@@ -98,7 +190,10 @@ describe('transcribe single-path & Web Speech behavior', () => {
       value: {
         onLine: true,
         mediaDevices: {
-          getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+          getUserMedia: async (constraints) => {
+            lastGumConstraints = constraints;
+            return { getTracks: () => [{ stop() {} }] };
+          },
         },
       },
       configurable: true,
@@ -112,7 +207,9 @@ describe('transcribe single-path & Web Speech behavior', () => {
       Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
     }
     globalThis.sessionStorage = origSession;
+    globalThis.localStorage = origLocal;
     globalThis.fetch = origFetch;
+    _clearTtsCacheForTests();
     _resetApiStatusForTests(null);
   });
 
@@ -221,9 +318,13 @@ describe('transcribe single-path & Web Speech behavior', () => {
     }
   });
 
-  it('uses MediaRecorder only when status.stt is true, sets session flag on /api/stt failure without starting Web Speech after release', async () => {
+  it('uses MediaRecorder with audio constraints when status.stt is true, sets 5-min cooldown on /api/stt failure, and retries after cooldown expires', async () => {
     _resetApiStatusForTests({ stt: true, tts: true, llm: false });
-    globalThis.fetch = async () => ({ ok: false, status: 502 });
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({ error: 'Sarvam 429: rate limit', model: 'saaras:v4' }),
+    });
 
     const origNow = Date.now;
     let fakeNow = 1000;
@@ -235,26 +336,44 @@ describe('transcribe single-path & Web Speech behavior', () => {
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(mediaRecorderCreated, 1);
       assert.equal(instances.length, 0);
+      assert.deepEqual(lastGumConstraints, {
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
 
-      fakeNow = 2000;
+      fakeNow = 2000; // 1 second recorded
       stop();
       await new Promise((r) => setTimeout(r, 20));
 
       assert.ok(errorMsg);
       assert.equal(instances.length, 0); // NEVER starts Web Speech after release
-      assert.equal(globalThis.sessionStorage.getItem('bolbill_stt_failed'), '1');
+      const cooldownUntil = Number(globalThis.sessionStorage.getItem('bolbill_stt_cooldown_until'));
+      assert.ok(cooldownUntil > fakeNow);
+      assert.equal(getDailyUsage().sttSeconds, 1);
 
-      // Next press uses Web Speech immediately
+      // Next press during cooldown uses Web Speech immediately
       const stop2 = transcribe('hi', () => {}, () => {});
       assert.equal(instances.length, 1);
       assert.equal(mediaRecorderCreated, 1);
       stop2();
+
+      // After 5+ minutes cooldown expires, Sarvam MediaRecorder is used again
+      fakeNow = cooldownUntil + 1000;
+      const stop3 = transcribe('hi', () => {}, () => {});
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(mediaRecorderCreated, 2);
+      stop3(true);
     } finally {
       Date.now = origNow;
     }
   });
 
-  it('listenAuto uses Web Speech without button hold and stops on silence timeout', async () => {
+  it('listenAuto uses Web Speech first even when status.stt is true, falling back to Sarvam only if Web Speech is unsupported', async () => {
+    _resetApiStatusForTests({ stt: true, tts: false, llm: false });
     let timedOut = false;
     const stop = listenAuto('hi', {
       timeoutMs: 30,
@@ -262,6 +381,7 @@ describe('transcribe single-path & Web Speech behavior', () => {
       onError: () => {},
       onTimeout: () => { timedOut = true; },
     });
+    assert.equal(mediaRecorderCreated, 0);
     assert.equal(instances.length, 1);
     assert.equal(instances[0].started, true);
     instances[0].onaudiostart();
@@ -269,9 +389,21 @@ describe('transcribe single-path & Web Speech behavior', () => {
     assert.equal(timedOut, true);
     assert.equal(instances[0].aborted, true);
     stop();
+
+    // When Web Speech is unsupported, listenAuto falls back to Sarvam MediaRecorder
+    delete globalThis.window.SpeechRecognition;
+    const stopAutoMr = listenAuto('hi', {
+      timeoutMs: 80,
+      onResult: () => {},
+      onError: () => {},
+      onTimeout: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(mediaRecorderCreated, 1);
+    stopAutoMr(true);
   });
 
-  it('speak() returns a Promise resolving only when speechSynthesis onend fires', async () => {
+  it('speak() skips Sarvam TTS for >=150 chars and caches short Sarvam audio by lang + text', async () => {
     let spokenUtter = null;
     globalThis.SpeechSynthesisUtterance = class {
       constructor(t) { this.text = t; }
@@ -282,10 +414,42 @@ describe('transcribe single-path & Web Speech behavior', () => {
       speak: (u) => { spokenUtter = u; },
       addEventListener: () => {},
     };
+    globalThis.URL = { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} };
+    globalThis.Audio = class {
+      constructor() { this.handlers = {}; }
+      addEventListener(ev, fn) { this.handlers[ev] = fn; }
+      play() {
+        setTimeout(() => this.handlers.ended?.(), 5);
+        return Promise.resolve();
+      }
+      pause() {}
+    };
 
+    _resetApiStatusForTests({ stt: false, tts: true, llm: false });
+    let ttsFetches = 0;
+    globalThis.fetch = async () => {
+      ttsFetches += 1;
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+      };
+    };
+
+    // Short text -> calls /api/tts once, second call hits memory cache
+    await speak('बिल बन गया।', 'hi');
+    assert.equal(ttsFetches, 1);
+    assert.equal(getDailyUsage().ttsChars, 'बिल बन गया।'.length);
+
+    await speak('बिल बन गया।', 'hi');
+    assert.equal(ttsFetches, 1); // cache hit!
+
+    // Long text (>=150 chars) -> skips Sarvam /api/tts and resolves when browser speechSynthesis ends
+    const longText = 'अ'.repeat(150);
     let resolved = false;
-    const p = speak('बिल बन गया।', 'hi').then(() => { resolved = true; });
+    const p = speak(longText, 'hi').then(() => { resolved = true; });
     await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ttsFetches, 1);
     assert.equal(resolved, false);
     assert.ok(spokenUtter);
     spokenUtter.onend();

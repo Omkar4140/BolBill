@@ -4,6 +4,7 @@
  */
 import { useState } from 'react';
 import { Q, formatPhoneGroup5 } from '../logic/dialog.js';
+import { MicSvg } from './HoldToTalkButton.jsx';
 
 function getItemLabel(item, lang) {
   if (lang === 'mr') return item.marathi;
@@ -127,8 +128,9 @@ export default function PendingQuestionCard({ pendingQuestion, lang, isListening
       </div>
 
       {handsFree && isListening && (
-        <div className="bg-red-600 text-white rounded-xl px-4 py-2 font-extrabold text-[20px] animate-pulse text-center">
-          🎤 {lang === 'mr' ? 'ऐकत आहे... बोला किंवा खाली दाबा' : lang === 'hi' ? 'सुन रहा हूँ... बोलें या नीचे दबाएं' : 'Sun raha hoon... bolein ya tap karein'}
+        <div className="bg-red-600 text-white rounded-xl px-4 py-2 font-extrabold text-[20px] animate-pulse flex items-center justify-center gap-2">
+          <MicSvg className="w-6 h-6 text-white shrink-0" />
+          <span>{lang === 'mr' ? 'ऐकत आहे... बोला किंवा खाली दाबा' : lang === 'hi' ? 'सुन रहा हूँ... बोलें या नीचे दबाएं' : 'Sun raha hoon... bolein ya tap karein'}</span>
         </div>
       )}
 

@@ -9,7 +9,14 @@
  *   transcribe(lang, onResult, onError, onInterim, onStart, onNotice) → stop()
  */
 
-import { getCachedApiStatus, logDebug, recordApiCode, setDebugPath } from './apiStatus.js';
+import {
+  getCachedApiStatus,
+  logDebug,
+  recordApiCode,
+  setDebugPath,
+  setLastSttModel,
+  recordSttSeconds,
+} from './apiStatus.js';
 
 const SPEECH_LANG = {
   hi: 'hi-IN',
@@ -18,9 +25,10 @@ const SPEECH_LANG = {
 };
 
 const MIN_HOLD_MS = 500;
-const MAX_HOLD_MS = 30000; // Sarvam synchronous REST STT limit: 30 seconds
+const MAX_SARVAM_HOLD_MS = 10000; // Cost cap: max 10 seconds per Sarvam STT recording
 const FINAL_WAIT_MS = 2000;
-const STT_FAILED_KEY = 'bolbill_stt_failed';
+const STT_COOLDOWN_KEY = 'bolbill_stt_cooldown_until';
+const STT_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute cooldown after /api/stt failure
 
 function checkWebSpeech() {
   return typeof window !== 'undefined' &&
@@ -33,19 +41,20 @@ function checkMediaRecorder() {
     !!navigator?.mediaDevices?.getUserMedia;
 }
 
-export function hasSttSessionFailure() {
+export function hasSttCooldown() {
   try {
-    return typeof sessionStorage !== 'undefined' &&
-      sessionStorage.getItem(STT_FAILED_KEY) === '1';
+    if (typeof sessionStorage === 'undefined') return false;
+    const until = Number(sessionStorage.getItem(STT_COOLDOWN_KEY) || 0);
+    return Number.isFinite(until) && until > Date.now();
   } catch {
     return false;
   }
 }
 
-function markSttSessionFailure() {
+function startSttCooldown() {
   try {
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(STT_FAILED_KEY, '1');
+      sessionStorage.setItem(STT_COOLDOWN_KEY, String(Date.now() + STT_COOLDOWN_MS));
     }
   } catch {
     // ignore storage errors
@@ -55,7 +64,7 @@ function markSttSessionFailure() {
 /** True when the browser can capture speech via Web Speech or configured Sarvam STT. */
 export function isMicAvailable() {
   const status = getCachedApiStatus();
-  if (status?.stt && !hasSttSessionFailure() && checkMediaRecorder()) {
+  if (status?.stt && !hasSttCooldown() && checkMediaRecorder()) {
     return true;
   }
   return checkWebSpeech();
@@ -469,9 +478,20 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice, o
 
 // ── Path B: MediaRecorder + /api/stt only (no post-release Web Speech) ────────
 
+const AUDIO_CONSTRAINTS = {
+  audio: {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+  },
+};
+
 async function sendToStt(blob, mimeType, lang, durationMs) {
   const buffer = await blob.arrayBuffer();
   const audio = arrayBufferToBase64(buffer);
+  recordSttSeconds(durationMs / 1000);
+
   const res = await fetch('/api/stt', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -479,11 +499,23 @@ async function sendToStt(blob, mimeType, lang, durationMs) {
   });
 
   recordApiCode('/api/stt', res.status);
-  if (!res.ok) {
-    throw new Error(`stt-http-${res.status}`);
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
   }
 
-  const data = await res.json();
+  if (data?.model) {
+    setLastSttModel(data.model);
+  }
+
+  if (!res.ok) {
+    const reason = data?.error || `HTTP ${res.status}`;
+    logDebug('stt-fail', `${res.status} (${data?.model || 'unknown'}): ${reason}`);
+    throw new Error(reason);
+  }
+
   return typeof data?.transcript === 'string' ? data.transcript : '';
 }
 
@@ -515,7 +547,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
     }
   };
 
-  navigator.mediaDevices.getUserMedia({ audio: true })
+  navigator.mediaDevices.getUserMedia(AUDIO_CONSTRAINTS)
     .then((mediaStream) => {
       if (!active || cancelled) {
         mediaStream.getTracks().forEach((track) => track.stop());
@@ -532,7 +564,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
           : new window.MediaRecorder(stream);
       } catch (err) {
         cleanupStream();
-        markSttSessionFailure();
+        startSttCooldown();
         logDebug('mr-init-err', err?.message || 'MediaRecorder init failed');
         onError(getErrorMsg('stt-failed', lang));
         return;
@@ -546,7 +578,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
 
       recorder.onerror = () => {
         cleanupStream();
-        markSttSessionFailure();
+        startSttCooldown();
         logDebug('mr-err', 'MediaRecorder error');
         onError(getErrorMsg('stt-failed', lang));
       };
@@ -571,7 +603,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
           return;
         }
 
-        if (!autoMode && elapsed < MIN_HOLD_MS) {
+        if (elapsed < MIN_HOLD_MS) {
           logDebug('mr-short-hold', `${elapsed}ms < ${MIN_HOLD_MS}ms ignored`);
           return;
         }
@@ -582,7 +614,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
             onTimeout?.();
             return;
           }
-          markSttSessionFailure();
+          startSttCooldown();
           logDebug('mr-empty-blob', '0 bytes');
           onError(getErrorMsg('stt-failed', lang));
           return;
@@ -593,7 +625,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
           logDebug('mr-result', `"${transcript}"`);
           onResult(transcript);
         } catch (err) {
-          markSttSessionFailure();
+          startSttCooldown();
           logDebug('mr-stt-err', err?.message || 'stt request failed');
           onError(getErrorMsg('stt-failed', lang));
         }
@@ -655,13 +687,14 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
             if (!heardSpeech) autoSilenceTriggered = true;
             recorder.stop();
           }
-        }, silenceTimeoutMs);
+        }, Math.min(silenceTimeoutMs, MAX_SARVAM_HOLD_MS));
       } else {
         maxTimer = setTimeout(() => {
           if (recorder && recorder.state === 'recording') {
+            logDebug('mr-10s-cap', 'max 10s reached');
             recorder.stop();
           }
-        }, MAX_HOLD_MS);
+        }, MAX_SARVAM_HOLD_MS);
       }
     })
     .catch((err) => {
@@ -672,7 +705,7 @@ function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
         onError(getErrorMsg('not-allowed', lang));
         return;
       }
-      markSttSessionFailure();
+      startSttCooldown();
       logDebug('mr-gum-err', err?.name || 'getUserMedia failed');
       onError(getErrorMsg('audio-capture', lang));
     });
@@ -701,13 +734,13 @@ function resolvedLogMime(recorder, mimeType) {
 
 /**
  * transcribe(lang, onResult, onError, onInterim, onStart, onNotice, options) → stop()
- * Picks ONE path at press/start time:
- * - Sarvam MediaRecorder + /api/stt if status.stt === true and no earlier failure this session
- * - Web Speech API otherwise (synchronous start inside pointerdown)
+ * Main hold-to-talk billing mic:
+ * - Uses Sarvam MediaRecorder + /api/stt when status.stt is true and not in 5-min cooldown
+ * - Uses Web Speech API otherwise (synchronous start inside pointerdown)
  */
 export function transcribe(lang, onResult, onError, onInterim, onStart, onNotice, options = {}) {
   const status = getCachedApiStatus();
-  const useSarvam = Boolean(status?.stt) && !hasSttSessionFailure() && checkMediaRecorder();
+  const useSarvam = Boolean(status?.stt) && !hasSttCooldown() && checkMediaRecorder();
 
   if (useSarvam) {
     return startMediaRecorder(lang, onResult, onError, onStart, options);
@@ -717,13 +750,17 @@ export function transcribe(lang, onResult, onError, onInterim, onStart, onNotice
 }
 
 /**
- * Hands-free single-utterance auto-listen using the exact same capture path.
- * Automatically stops after ~8s of silence and triggers onTimeout (show tap buttons).
+ * Hands-free single-utterance auto-listen for yes/no & follow-up questions.
+ * Cost control: uses Web Speech first; falls back to Sarvam only if Web Speech is unsupported.
  */
 export function listenAuto(lang, { onResult, onError, onInterim, onStart, onNotice, onTimeout, timeoutMs = 8000 }) {
-  return transcribe(lang, onResult, onError, onInterim, onStart, onNotice, {
-    autoMode: true,
-    silenceTimeoutMs: timeoutMs,
-    onTimeout,
-  });
+  const opts = { autoMode: true, silenceTimeoutMs: timeoutMs, onTimeout };
+  if (checkWebSpeech()) {
+    return startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice, opts);
+  }
+  const status = getCachedApiStatus();
+  if (status?.stt && !hasSttCooldown() && checkMediaRecorder()) {
+    return startMediaRecorder(lang, onResult, onError, onStart, opts);
+  }
+  return startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice, opts);
 }

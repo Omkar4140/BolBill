@@ -1,6 +1,6 @@
 /**
  * DebugPanel.jsx — on-screen diagnostics rendered only when ?debug=1 is in the URL.
- * Shows chosen speech path, events, errors, API status, and HTTP response codes.
+ * Shows chosen speech path, model, cooldown, daily STT/TTS usage, events, errors, and HTTP codes.
  */
 import { useEffect, useState } from 'react';
 import {
@@ -44,8 +44,15 @@ export default function DebugPanel() {
           <span className="text-emerald-300">{JSON.stringify(snap.status)}</span>
         </div>
         <div>
-          Path: <span className="text-amber-300">{snap.lastPath}</span> | stt_failed:{' '}
-          <span className="text-red-300">{String(snap.sttFailedFlag)}</span>
+          Path: <span className="text-amber-300">{snap.lastPath}</span> | Model:{' '}
+          <span className="text-cyan-300">{snap.lastSttModel || '-'}</span> | Cooldown:{' '}
+          <span className="text-red-300">{snap.cooldownRemainingSec}s</span>
+        </div>
+        <div>
+          Today ({snap.usage?.date}):{' '}
+          <span className="text-emerald-300">
+            STT {snap.usage?.sttSeconds ?? 0}s | TTS {snap.usage?.ttsChars ?? 0} chars
+          </span>
         </div>
         <div>
           Route codes:{' '}
