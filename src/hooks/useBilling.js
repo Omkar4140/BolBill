@@ -2,7 +2,7 @@
  * useBilling.js — custom hook encapsulating the billing, confirm, restock,
  * price-update, summary-voice, and demo pipelines backed by store.js.
  */
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { parseUtterance } from '../logic/parser.js';
 import { spokenTotal } from '../logic/spokenTotal.js';
 import { addItem, removeItem, applyFix, INITIAL_BILL } from '../logic/bill.js';
@@ -18,7 +18,8 @@ import {
   recordChoicePreference, getTodaySummary,
 } from '../store.js';
 import { getStrings } from '../i18n.js';
-import { hasSpeechSupport, transcribe } from '../voice/transcribe.js';
+import { hasSpeechSupport, isMicAvailable, transcribe } from '../voice/transcribe.js';
+import { fetchApiStatus, recordApiCode } from '../voice/apiStatus.js';
 import { speak } from '../voice/speak.js';
 
 function entryFromCatItem(catItem, qty, unit) {
@@ -45,8 +46,21 @@ function buildWhatsAppUrl(phone, sale) {
 
 const LLM_COUNTER_KEY = 'bolbill_llm_counter';
 const LLM_DAILY_LIMIT = 15;
+let serverLlmUnavailable = false;
 
-function checkAndIncrementLLMCounter() {
+function canUseLLM() {
+  const today = new Date().toISOString().slice(0, 10);
+  let stored;
+  try {
+    stored = JSON.parse(localStorage.getItem(LLM_COUNTER_KEY) || '{}');
+  } catch {
+    stored = {};
+  }
+  if (stored.date !== today) return true;
+  return (stored.count || 0) < LLM_DAILY_LIMIT;
+}
+
+function incrementLLMCounter() {
   const today = new Date().toISOString().slice(0, 10);
   let stored;
   try {
@@ -57,20 +71,25 @@ function checkAndIncrementLLMCounter() {
   if (stored.date !== today) {
     stored = { date: today, count: 0 };
   }
-  if (stored.count >= LLM_DAILY_LIMIT) return false;
   stored.count += 1;
   localStorage.setItem(LLM_COUNTER_KEY, JSON.stringify(stored));
-  return true;
 }
 
 async function tryLLM(text) {
-  if (!checkAndIncrementLLMCounter()) return null;
+  const status = await fetchApiStatus();
+  if (!status.llm || serverLlmUnavailable || !canUseLLM()) return null;
   try {
     const res = await fetch('/api/parse', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
     });
+    recordApiCode('/api/parse', res.status);
+    if (res.status === 503) {
+      serverLlmUnavailable = true;
+      return null;
+    }
+    incrementLLMCounter();
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -94,6 +113,7 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
   const [infoMsg, setInfoMsg] = useState('');
   const [spokenFallbackText, setSpokenFallbackText] = useState('');
   const [isListening, setIsListening] = useState(false);
+  const [hasMic, setHasMic] = useState(hasSpeechSupport);
   const [pendingQuestion, setPendingQuestion] = useState(null);
   const [showTapGrid, setShowTapGrid] = useState(false);
   const [whatsappUrl, setWhatsappUrl] = useState('');
@@ -101,11 +121,18 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
 
   const lastItemRef = useRef(null);
   const stopRecRef = useRef(null);
+  const pressStartRef = useRef(0);
   const billRef = useRef(INITIAL_BILL);
   const prevBillRef = useRef(null);
   const dialogRef = useRef(createDialog());
   const storeRef = useRef(store);
   storeRef.current = store;
+
+  useEffect(() => {
+    fetchApiStatus().then(() => {
+      setHasMic(isMicAvailable());
+    });
+  }, []);
 
   const updateBill = useCallback((next) => {
     setBill(next);
@@ -118,9 +145,10 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
 
   const sayAndShow = useCallback((text) => {
     if (!text) return;
-    const { usedFallback } = speak(text, lang);
-    if (usedFallback) setSpokenFallbackText(text);
-    else setSpokenFallbackText('');
+    speak(text, lang).then(({ usedFallback }) => {
+      if (usedFallback) setSpokenFallbackText(text);
+      else setSpokenFallbackText('');
+    });
   }, [lang]);
 
   const confirmBill = useCallback(() => {
@@ -400,7 +428,9 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     // 7. Price update intent ("Aashirvaad atta 250")
     if (parsed.intent === 'price_update' && parsed.items?.[0]) {
       const target = parsed.items[0];
-      const catItem = curCatalogue.find((c) => c.id === target.id);
+      const matched = target.id ? null : findItem(target.name ?? target.query ?? '')?.item;
+      const targetId = target.id ?? matched?.id;
+      const catItem = curCatalogue.find((c) => c.id === targetId);
       if (catItem && target.price != null) {
         const nextStore = updateItemPrice(storeRef.current, catItem.id, target.price);
         setStore(nextStore);
@@ -415,7 +445,9 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     // 8. Restock intent ("50 packet Maggi add karo")
     if (parsed.intent === 'restock' && parsed.items?.[0]) {
       const target = parsed.items[0];
-      const catItem = curCatalogue.find((c) => c.id === target.id);
+      const matched = target.id ? null : findItem(target.name ?? target.query ?? '')?.item;
+      const targetId = target.id ?? matched?.id;
+      const catItem = curCatalogue.find((c) => c.id === targetId);
       if (catItem) {
         const curStock = catItem.stock ?? 0;
         if (isDemo) {
@@ -581,13 +613,14 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
   }, [updateBill, sayAndShow]);
 
   const startListening = useCallback(() => {
-    if (isListening) return;
-    setIsListening(true);
+    if (stopRecRef.current || isListening) return;
+    pressStartRef.current = Date.now();
     setStatusMsg('');
 
     stopRecRef.current = transcribe(
       lang,
       (text) => {
+        stopRecRef.current = null;
         setIsListening(false);
         if (text) {
           handleText(text);
@@ -599,19 +632,34 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
         }
       },
       (errMsg) => {
+        stopRecRef.current = null;
         setIsListening(false);
+        setHasMic(isMicAvailable());
         setStatusMsg(errMsg);
         const { state: ds, showTapGrid: grid } = recordFailure(dialogRef.current);
         updateDialog(ds);
         if (grid) setShowTapGrid(true);
+      },
+      (interimText) => {
+        if (interimText) setHeardText(interimText);
+      },
+      () => {
+        setIsListening(true);
+      },
+      (noticeMsg) => {
+        if (noticeMsg) setInfoMsg(noticeMsg);
       }
     );
   }, [lang, isListening, handleText, updateDialog, sayAndShow]);
 
   const stopListening = useCallback(() => {
+    const elapsed = Date.now() - pressStartRef.current;
     if (stopRecRef.current) {
       stopRecRef.current();
       stopRecRef.current = null;
+    }
+    if (elapsed < 500) {
+      setIsListening(false);
     }
   }, []);
 
@@ -646,7 +694,7 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     infoMsg,
     spokenFallbackText,
     isListening,
-    hasMic: hasSpeechSupport,
+    hasMic,
     pendingQuestion,
     showTapGrid,
     whatsappUrl,

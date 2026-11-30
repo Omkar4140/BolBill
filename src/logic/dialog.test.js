@@ -21,7 +21,6 @@ import {
   resolveDialog,
   clearDialog,
   sortByPreference,
-  getPreference,
   Q,
 } from './dialog.js';
 import { CATALOGUE } from '../data/catalogue.js';

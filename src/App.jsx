@@ -8,6 +8,7 @@ import BillingScreen from './screens/BillingScreen.jsx';
 import RestockScreen from './screens/RestockScreen.jsx';
 import SummaryScreen from './screens/SummaryScreen.jsx';
 import PricesScreen from './screens/PricesScreen.jsx';
+import DebugPanel from './components/DebugPanel.jsx';
 
 const NAV_TABS = ['billing', 'restock', 'summary', 'prices'];
 
@@ -84,6 +85,7 @@ export default function App() {
             billing={billing}
           />
         )}
+        <DebugPanel />
       </main>
 
       <nav

@@ -18,6 +18,8 @@
  * when usedFallback is true (no native Marathi voice).
  */
 
+import { fetchApiStatus, recordApiCode } from './apiStatus.js';
+
 const LANG_CODE = {
   hi: 'hi-IN',
   mr: 'mr-IN',
@@ -25,15 +27,25 @@ const LANG_CODE = {
 };
 
 // ── Sarvam TTS attempt ───────────────────────────────────────────────────────
+// Cached once /api/tts returns 503 or /api/status reports tts:false.
+let serverTtsUnavailable = false;
 
 async function tryServerTTS(text, lang) {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined' || serverTtsUnavailable) return false;
+  const status = await fetchApiStatus();
+  if (!status.tts) return false;
+
   try {
     const res = await fetch('/api/tts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, lang }),
     });
+    recordApiCode('/api/tts', res.status);
+    if (res.status === 503) {
+      serverTtsUnavailable = true;
+      return false;
+    }
     if (!res.ok) return false;
 
     const arrayBuf = await res.arrayBuffer();
@@ -126,11 +138,4 @@ export async function speak(text, lang) {
   if (serverOk) return { usedFallback: false };
 
   return browserSpeak(text, lang);
-}
-
-/** Cancel any in-progress browser speech. */
-export function stopSpeaking() {
-  if (typeof window !== 'undefined' && window.speechSynthesis) {
-    window.speechSynthesis.cancel();
-  }
 }

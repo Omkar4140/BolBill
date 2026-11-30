@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { getStrings } from '../i18n.js';
 import { getCatalogueItems } from '../store.js';
 import PendingQuestionCard from '../components/PendingQuestionCard.jsx';
+import HoldToTalkButton from '../components/HoldToTalkButton.jsx';
 
 function getItemName(item, lang) {
   if (lang === 'mr') return item.marathi;
@@ -55,18 +56,12 @@ export default function RestockScreen({ lang, store, billing }) {
       </div>
 
       {hasMic && (
-        <button
-          type="button"
-          onPointerDown={(e) => { e.preventDefault(); startListening(); }}
-          onPointerUp={(e) => { e.preventDefault(); stopListening(); }}
-          onPointerLeave={(e) => { e.preventDefault(); stopListening(); }}
-          className={`w-full min-h-[68px] px-5 py-3 rounded-2xl border-2 border-slate-950 font-black text-[20px] flex items-center justify-center gap-3 cursor-pointer ${
-            isListening ? 'bg-red-600 text-white animate-pulse' : 'bg-amber-400 text-slate-950'
-          }`}
-        >
-          <span>{isListening ? '🔴' : '🎤'}</span>
-          <span>{t.billing.holdToTalk}</span>
-        </button>
+        <HoldToTalkButton
+          lang={lang}
+          isListening={isListening}
+          startListening={startListening}
+          stopListening={stopListening}
+        />
       )}
 
       <form onSubmit={submitVoiceText} className="flex gap-2">

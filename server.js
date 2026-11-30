@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { parseHandler, ttsHandler, sttHandler } from './lib/handlers.js';
+import { statusHandler, parseHandler, ttsHandler, sttHandler } from './lib/handlers.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,6 +12,11 @@ const port = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '6mb' }));
 app.use(express.static(distDir));
+
+app.get('/api/status', (_req, res) => {
+  const result = statusHandler(process.env);
+  res.status(result.status).json(result.body);
+});
 
 app.post('/api/parse', async (req, res) => {
   const result = await parseHandler(req.body, process.env);

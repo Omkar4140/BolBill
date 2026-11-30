@@ -6,6 +6,7 @@ import { getStrings } from '../i18n.js';
 import ItemCard from '../components/ItemCard.jsx';
 import PendingQuestionCard from '../components/PendingQuestionCard.jsx';
 import TapGrid from '../components/TapGrid.jsx';
+import HoldToTalkButton from '../components/HoldToTalkButton.jsx';
 
 export default function BillingScreen({ lang, billing }) {
   const t = getStrings(lang);
@@ -41,16 +42,6 @@ export default function BillingScreen({ lang, billing }) {
     if (!val) return;
     handleText(val);
     setInputText('');
-  }
-
-  function onMicDown(e) {
-    e.preventDefault();
-    startListening();
-  }
-
-  function onMicUp(e) {
-    e.preventDefault();
-    stopListening();
   }
 
   return (
@@ -142,25 +133,12 @@ export default function BillingScreen({ lang, billing }) {
 
       <div className="space-y-3">
         {hasMic ? (
-          <button
-            type="button"
-            onPointerDown={onMicDown}
-            onPointerUp={onMicUp}
-            onPointerLeave={onMicUp}
-            aria-pressed={isListening}
-            className={`w-full min-h-[76px] px-5 py-4 rounded-2xl border-2 border-slate-950 font-black text-[22px] flex items-center justify-center gap-3 cursor-pointer select-none transition-colors ${
-              isListening
-                ? 'bg-red-600 text-white animate-pulse'
-                : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
-            }`}
-          >
-            <span aria-hidden="true">{isListening ? '🔴' : '🎤'}</span>
-            <span>
-              {isListening
-                ? (lang === 'mr' ? 'ऐकत आहे...' : lang === 'hi' ? 'सुन रहा हूँ...' : 'Sun raha hoon...')
-                : t.billing.holdToTalk}
-            </span>
-          </button>
+          <HoldToTalkButton
+            lang={lang}
+            isListening={isListening}
+            startListening={startListening}
+            stopListening={stopListening}
+          />
         ) : (
           <div className="bg-slate-200 border-2 border-slate-500 rounded-2xl p-4 text-[20px] font-semibold text-slate-700 text-center">
             🚫 {lang === 'mr' ? 'माइक उपलब्ध नाही' : lang === 'hi' ? 'माइक उपलब्ध नहीं' : 'Mic available nahi'}

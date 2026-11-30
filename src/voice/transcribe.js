@@ -1,19 +1,15 @@
 /**
  * transcribe.js — hold-to-talk speech-to-text wrapper.
- * Uses MediaRecorder + POST /api/stt (Sarvam Saaras) when available,
- * and falls back to the browser Web Speech API on any error or 503.
  *
- * Keeps the single transcribe(lang, onResult, onError) → stop() interface.
+ * Chooses ONE capture path at press time (never both):
+ *   1. MediaRecorder + POST /api/stt when /api/status says stt:true and no prior failure this session.
+ *   2. Web Speech API otherwise (created & started synchronously inside pointerdown).
  *
- * lang: 'hi' | 'mr' | 'hinglish'
- * onResult(text: string): called once with the final transcript
- * onError(msg: string): called with a user-visible error message in the
- *   current language (messages must be shown by the caller, not spoken here)
- *
- * Usage (hold-to-talk):
- *   const stop = transcribe(lang, onResult, onError);   // mousedown / touchstart
- *   stop();                                              // mouseup / touchend
+ * Keeps compatible signature:
+ *   transcribe(lang, onResult, onError, onInterim, onStart, onNotice) → stop()
  */
+
+import { getCachedApiStatus, logDebug, recordApiCode, setDebugPath } from './apiStatus.js';
 
 const SPEECH_LANG = {
   hi: 'hi-IN',
@@ -22,20 +18,50 @@ const SPEECH_LANG = {
 };
 
 const MIN_HOLD_MS = 500;
-const MAX_HOLD_MS = 30000; // Sarvam REST STT limit: 30 seconds
+const MAX_HOLD_MS = 30000; // Sarvam synchronous REST STT limit: 30 seconds
+const FINAL_WAIT_MS = 2000;
+const STT_FAILED_KEY = 'bolbill_stt_failed';
 
-const hasWebSpeech = typeof window !== 'undefined' &&
-  !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+function checkWebSpeech() {
+  return typeof window !== 'undefined' &&
+    !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+}
 
-const hasMediaRecorder = typeof window !== 'undefined' &&
-  typeof window.MediaRecorder !== 'undefined' &&
-  !!navigator?.mediaDevices?.getUserMedia;
+function checkMediaRecorder() {
+  return typeof window !== 'undefined' &&
+    typeof window.MediaRecorder !== 'undefined' &&
+    !!navigator?.mediaDevices?.getUserMedia;
+}
 
-/** True when the browser supports MediaRecorder or Web Speech API recognition. */
-export const hasSpeechSupport = hasMediaRecorder || hasWebSpeech;
+export function hasSttSessionFailure() {
+  try {
+    return typeof sessionStorage !== 'undefined' &&
+      sessionStorage.getItem(STT_FAILED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
-// Cached once /api/stt returns 503 (key not set) so subsequent holds go straight to Web Speech.
-let serverSttUnavailable = false;
+function markSttSessionFailure() {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(STT_FAILED_KEY, '1');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** True when the browser can capture speech via Web Speech or configured Sarvam STT. */
+export function isMicAvailable() {
+  const status = getCachedApiStatus();
+  if (status?.stt && !hasSttSessionFailure() && checkMediaRecorder()) {
+    return true;
+  }
+  return checkWebSpeech();
+}
+
+export const hasSpeechSupport = checkMediaRecorder() || checkWebSpeech();
 
 const ERROR_MESSAGES = {
   'not-allowed': {
@@ -43,10 +69,30 @@ const ERROR_MESSAGES = {
     mr: 'माइक बंद आहे. खाली लिहून बिल बनवा.',
     hinglish: 'Mic band hai. Neeche likhkar bill banayein.',
   },
+  'no-speech': {
+    hi: 'आवाज़ नहीं सुनाई दी, फिर से दबाकर बोलिए।',
+    mr: 'आवाज ऐकू आला नाही, पुन्हा दाबून बोला.',
+    hinglish: 'Awaaz nahi sunai di, phir se dabakar boliye.',
+  },
+  'audio-capture': {
+    hi: 'माइक चालू नहीं हो सका। किसी और ऐप में बंद करें।',
+    mr: 'माइक सुरू होऊ शकला नाही. दुसऱ्या अ‍ॅपमधून बंद करा.',
+    hinglish: 'Mic start nahi ho saka. Hardware check karein.',
+  },
   network: {
     hi: 'इंटरनेट नहीं है। माइक काम नहीं करेगा।',
     mr: 'इंटरनेट नाही. माइक काम करणार नाही.',
     hinglish: 'Internet nahi hai. Mic kaam nahi karega.',
+  },
+  'language-not-supported': {
+    hi: 'इस ब्राउज़र में यह भाषा सपोर्ट नहीं है। नीचे लिखें।',
+    mr: 'या ब्राउझरमध्ये ही भाषा सपोर्ट नाही. खाली लिहा.',
+    hinglish: 'Is browser mein yeh language supported nahi hai.',
+  },
+  'stt-failed': {
+    hi: 'सर्वर आवाज़ नहीं पढ़ सका। अगली बार ब्राउज़र माइक चलेगा।',
+    mr: 'सर्व्हर आवाज वाचू शकला नाही. पुढच्या वेळी ब्राउझर माइक चालेल.',
+    hinglish: 'Server awaaz nahi padh saka. Agli baar browser mic chalega.',
   },
   default: {
     hi: 'आवाज़ साफ़ नहीं आई, फिर से बोलिए।',
@@ -55,8 +101,11 @@ const ERROR_MESSAGES = {
   },
 };
 
+const MR_FALLBACK_NOTICE = 'मराठी आवाज सपोर्ट नाही / मिळाला नाही — हिंदी (hi-IN) वापरत आहे.';
+
 function getErrorMsg(errorCode, lang) {
-  const map = ERROR_MESSAGES[errorCode] ?? ERROR_MESSAGES.default;
+  const normalized = errorCode === 'service-not-allowed' ? 'not-allowed' : errorCode;
+  const map = ERROR_MESSAGES[normalized] ?? ERROR_MESSAGES.default;
   return map[lang] ?? map.hinglish;
 }
 
@@ -82,69 +131,275 @@ function arrayBufferToBase64(buffer) {
   return btoa(binary);
 }
 
-// ── Web Speech API fallback ───────────────────────────────────────────────────
+// ── Path A: Web Speech API only (synchronous start inside pointerdown) ────────
 
-function startWebSpeech(lang, onResult, onError, { skipMinHoldCheck = false } = {}) {
-  if (!hasWebSpeech) {
-    const code = typeof navigator !== 'undefined' && navigator.onLine === false ? 'network' : 'default';
-    onError(getErrorMsg(code, lang));
+function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
+  if (!checkWebSpeech()) {
+    const code = typeof navigator !== 'undefined' && navigator.onLine === false
+      ? 'network'
+      : 'language-not-supported';
+    const msg = getErrorMsg(code, lang);
+    logDebug('ws-unsupported', msg);
+    onError(msg);
     return () => {};
   }
 
+  setDebugPath('webspeech');
   const SpeechRecognition =
     window.SpeechRecognition || window.webkitSpeechRecognition;
 
-  const rec = new SpeechRecognition();
-  rec.lang = SPEECH_LANG[lang] ?? 'hi-IN';
-  rec.interimResults = false;
-  rec.maxAlternatives = 1;
-  rec.continuous = false;
-
-  let startTime = Date.now();
+  let activeLang = SPEECH_LANG[lang] ?? 'hi-IN';
+  let triedHindiFallback = false;
+  let held = true;
   let finished = false;
-  let finalTranscript = '';
+  let audioStarted = false;
+  let restarting = false;
+  let waitingHindiRetry = false;
+  const pressTime = Date.now();
 
-  rec.onstart = () => {
-    startTime = Date.now();
-  };
+  let accumulatedFinal = '';
+  let sessionFinal = '';
+  let latestInterim = '';
+  let pendingError = null;
+  let releaseTimer = null;
+  let currentRec = null;
 
-  rec.onresult = (event) => {
-    finalTranscript = event.results[0]?.[0]?.transcript ?? '';
-  };
-
-  rec.onerror = (event) => {
-    if (finished) return;
-    finished = true;
-    onError(getErrorMsg(event.error, lang));
-  };
-
-  rec.onend = () => {
-    if (finished) return;
-    finished = true;
-    const elapsed = Date.now() - startTime;
-    if (!skipMinHoldCheck && elapsed < MIN_HOLD_MS) {
-      return;
+  const clearReleaseTimer = () => {
+    if (releaseTimer) {
+      clearTimeout(releaseTimer);
+      releaseTimer = null;
     }
-    onResult(finalTranscript);
   };
 
-  try {
-    rec.start();
-  } catch {
-    onError(getErrorMsg('default', lang));
-    return () => {};
-  }
+  const finishSuccess = (text) => {
+    if (finished) return;
+    finished = true;
+    clearReleaseTimer();
+    logDebug('ws-result', `"${text}"`);
+    onResult(text);
+  };
+
+  const finishError = (code) => {
+    if (finished) return;
+    finished = true;
+    clearReleaseTimer();
+    const msg = getErrorMsg(code, lang);
+    logDebug('ws-error', `${code}: ${msg}`);
+    onError(msg);
+  };
+
+  const spawnRecognition = (targetLang) => {
+    if (finished) return false;
+    restarting = false;
+    sessionFinal = '';
+    latestInterim = '';
+
+    const rec = new SpeechRecognition();
+    rec.lang = targetLang;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.continuous = false;
+    currentRec = rec;
+
+    rec.onaudiostart = () => {
+      logDebug('ws-audiostart', targetLang);
+      if (!finished && !audioStarted) {
+        audioStarted = true;
+        onStart?.();
+      }
+    };
+
+    rec.onresult = (event) => {
+      let curFinal = '';
+      let curInterim = '';
+      for (let i = 0; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        const txt = (res[0]?.transcript ?? '').trim();
+        if (!txt) continue;
+        if (res.isFinal) {
+          curFinal += (curFinal ? ' ' : '') + txt;
+        } else {
+          curInterim += (curInterim ? ' ' : '') + txt;
+        }
+      }
+
+      sessionFinal = curFinal;
+      latestInterim = curInterim;
+      const liveText = [accumulatedFinal, sessionFinal, latestInterim]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      if (liveText) {
+        logDebug('ws-interim', liveText);
+        onInterim?.(liveText);
+      }
+
+      if (!held && sessionFinal) {
+        const combined = [accumulatedFinal, sessionFinal].filter(Boolean).join(' ').trim();
+        try {
+          rec.abort?.();
+        } catch {
+          // ignore
+        }
+        finishSuccess(combined);
+      }
+    };
+
+    rec.onerror = (event) => {
+      const code = event?.error || 'default';
+      logDebug('ws-onerror', `${code} (${targetLang})`);
+      if (finished) return;
+
+      if (code === 'language-not-supported' && lang === 'mr' && targetLang === 'mr-IN' && !triedHindiFallback) {
+        triedHindiFallback = true;
+        activeLang = 'hi-IN';
+        restarting = true;
+        logDebug('mr-fallback', 'language-not-supported -> hi-IN');
+        onNotice?.(MR_FALLBACK_NOTICE);
+        return;
+      }
+
+      if (code === 'no-speech' && held) {
+        // Keep listening while button is held; onend will restart cleanly.
+        return;
+      }
+
+      if (code === 'aborted' && (restarting || !held)) {
+        return;
+      }
+
+      if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture' || code === 'network' || code === 'language-not-supported') {
+        finishError(code);
+        return;
+      }
+
+      pendingError = code;
+    };
+
+    rec.onend = () => {
+      logDebug('ws-onend', `held=${held} restart=${restarting} fin="${sessionFinal}" int="${latestInterim}"`);
+      if (finished) return;
+
+      if (sessionFinal) {
+        accumulatedFinal = [accumulatedFinal, sessionFinal].filter(Boolean).join(' ').trim();
+        sessionFinal = '';
+      }
+
+      if (restarting && (held || waitingHindiRetry)) {
+        spawnRecognition(activeLang);
+        return;
+      }
+
+      if (held) {
+        if (latestInterim) {
+          accumulatedFinal = [accumulatedFinal, latestInterim].filter(Boolean).join(' ').trim();
+          latestInterim = '';
+        }
+        logDebug('ws-restart', `ended before release -> restarting ${activeLang}`);
+        spawnRecognition(activeLang);
+        return;
+      }
+
+      const elapsed = Date.now() - pressTime;
+      if (elapsed < MIN_HOLD_MS && !waitingHindiRetry) {
+        finished = true;
+        clearReleaseTimer();
+        logDebug('ws-short-hold', `${elapsed}ms < ${MIN_HOLD_MS}ms ignored`);
+        return;
+      }
+
+      const bestText = [accumulatedFinal, latestInterim].filter(Boolean).join(' ').trim();
+      if (bestText) {
+        finishSuccess(bestText);
+        return;
+      }
+
+      if (lang === 'mr' && targetLang === 'mr-IN' && !triedHindiFallback) {
+        triedHindiFallback = true;
+        activeLang = 'hi-IN';
+        waitingHindiRetry = true;
+        pendingError = null;
+        logDebug('mr-fallback', 'empty result -> retry once with hi-IN');
+        onNotice?.(MR_FALLBACK_NOTICE);
+        spawnRecognition('hi-IN');
+        clearReleaseTimer();
+        releaseTimer = setTimeout(() => {
+          if (finished) return;
+          try {
+            currentRec?.abort?.();
+          } catch {
+            // ignore
+          }
+          const retryText = [accumulatedFinal, sessionFinal, latestInterim].filter(Boolean).join(' ').trim();
+          if (retryText) finishSuccess(retryText);
+          else if (pendingError) finishError(pendingError);
+          else finishSuccess('');
+        }, FINAL_WAIT_MS);
+        return;
+      }
+
+      if (pendingError) {
+        finishError(pendingError);
+      } else {
+        finishSuccess('');
+      }
+    };
+
+    try {
+      logDebug('ws-start', targetLang);
+      rec.start();
+      return true;
+    } catch (err) {
+      logDebug('ws-start-err', err?.message || 'start failed');
+      finishError('audio-capture');
+      return false;
+    }
+  };
+
+  spawnRecognition(activeLang);
 
   return function stopWebSpeech() {
-    try {
-      rec.stop();
-    } catch {
-      // already stopped — ignore
+    if (finished) return;
+    held = false;
+    const elapsed = Date.now() - pressTime;
+    logDebug('ws-stop', `elapsed=${elapsed}ms`);
+
+    if (elapsed < MIN_HOLD_MS) {
+      finished = true;
+      clearReleaseTimer();
+      try {
+        currentRec?.abort?.();
+      } catch {
+        // ignore
+      }
+      return;
     }
+
+    try {
+      currentRec?.stop?.();
+    } catch {
+      // ignore if already stopped
+    }
+
+    clearReleaseTimer();
+    releaseTimer = setTimeout(() => {
+      if (finished) return;
+      logDebug('ws-timeout', '2s wait elapsed, using best transcript');
+      try {
+        currentRec?.abort?.();
+      } catch {
+        // ignore
+      }
+      const bestText = [accumulatedFinal, sessionFinal, latestInterim].filter(Boolean).join(' ').trim();
+      if (bestText) finishSuccess(bestText);
+      else if (pendingError) finishError(pendingError);
+      else finishSuccess('');
+    }, FINAL_WAIT_MS);
   };
 }
 
-// ── MediaRecorder + /api/stt ──────────────────────────────────────────────────
+// ── Path B: MediaRecorder + /api/stt only (no post-release Web Speech) ────────
 
 async function sendToStt(blob, mimeType, lang, durationMs) {
   const buffer = await blob.arrayBuffer();
@@ -155,10 +410,7 @@ async function sendToStt(blob, mimeType, lang, durationMs) {
     body: JSON.stringify({ audio, mimeType, lang, durationMs }),
   });
 
-  if (res.status === 503) {
-    serverSttUnavailable = true;
-    throw new Error('stt-key-not-set');
-  }
+  recordApiCode('/api/stt', res.status);
   if (!res.ok) {
     throw new Error(`stt-http-${res.status}`);
   }
@@ -167,13 +419,13 @@ async function sendToStt(blob, mimeType, lang, durationMs) {
   return typeof data?.transcript === 'string' ? data.transcript : '';
 }
 
-function startMediaRecorder(lang, onResult, onError) {
+function startMediaRecorder(lang, onResult, onError, onStart) {
+  setDebugPath('sarvam-mediarecorder');
   let active = true;
   let recorder = null;
   let stream = null;
   let maxTimer = null;
   let startTime = Date.now();
-  let fallbackStop = null;
   const chunks = [];
 
   const cleanupStream = () => {
@@ -184,15 +436,6 @@ function startMediaRecorder(lang, onResult, onError) {
     if (stream) {
       stream.getTracks().forEach((track) => track.stop());
       stream = null;
-    }
-  };
-
-  const fallbackToWebSpeech = () => {
-    if (hasWebSpeech) {
-      fallbackStop = startWebSpeech(lang, onResult, onError, { skipMinHoldCheck: true });
-    } else {
-      const code = typeof navigator !== 'undefined' && navigator.onLine === false ? 'network' : 'default';
-      onError(getErrorMsg(code, lang));
     }
   };
 
@@ -211,9 +454,11 @@ function startMediaRecorder(lang, onResult, onError) {
         recorder = mimeType
           ? new window.MediaRecorder(stream, { mimeType })
           : new window.MediaRecorder(stream);
-      } catch {
+      } catch (err) {
         cleanupStream();
-        fallbackToWebSpeech();
+        markSttSessionFailure();
+        logDebug('mr-init-err', err?.message || 'MediaRecorder init failed');
+        onError(getErrorMsg('stt-failed', lang));
         return;
       }
 
@@ -225,7 +470,16 @@ function startMediaRecorder(lang, onResult, onError) {
 
       recorder.onerror = () => {
         cleanupStream();
-        fallbackToWebSpeech();
+        markSttSessionFailure();
+        logDebug('mr-err', 'MediaRecorder error');
+        onError(getErrorMsg('stt-failed', lang));
+      };
+
+      recorder.onstart = () => {
+        logDebug('mr-audiostart', resolvedLogMime(recorder, mimeType));
+        if (active && recorder?.state === 'recording') {
+          onStart?.();
+        }
       };
 
       recorder.onstop = async () => {
@@ -234,20 +488,26 @@ function startMediaRecorder(lang, onResult, onError) {
         cleanupStream();
 
         if (elapsed < MIN_HOLD_MS) {
+          logDebug('mr-short-hold', `${elapsed}ms < ${MIN_HOLD_MS}ms ignored`);
           return;
         }
 
         const blob = new Blob(chunks, { type: resolvedMime });
         if (!blob.size) {
-          fallbackToWebSpeech();
+          markSttSessionFailure();
+          logDebug('mr-empty-blob', '0 bytes');
+          onError(getErrorMsg('stt-failed', lang));
           return;
         }
 
         try {
           const transcript = await sendToStt(blob, resolvedMime, lang, elapsed);
+          logDebug('mr-result', `"${transcript}"`);
           onResult(transcript);
-        } catch {
-          fallbackToWebSpeech();
+        } catch (err) {
+          markSttSessionFailure();
+          logDebug('mr-stt-err', err?.message || 'stt request failed');
+          onError(getErrorMsg('stt-failed', lang));
         }
       };
 
@@ -262,18 +522,18 @@ function startMediaRecorder(lang, onResult, onError) {
       cleanupStream();
       if (!active) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        logDebug('mr-perm-denied', err?.name);
         onError(getErrorMsg('not-allowed', lang));
         return;
       }
-      fallbackToWebSpeech();
+      markSttSessionFailure();
+      logDebug('mr-gum-err', err?.name || 'getUserMedia failed');
+      onError(getErrorMsg('audio-capture', lang));
     });
 
   return function stopMediaRecorder() {
     active = false;
-    if (fallbackStop) {
-      fallbackStop();
-      return;
-    }
+    logDebug('mr-stop', `elapsed=${Date.now() - startTime}ms`);
     if (recorder && recorder.state === 'recording') {
       try {
         recorder.stop();
@@ -286,22 +546,25 @@ function startMediaRecorder(lang, onResult, onError) {
   };
 }
 
+function resolvedLogMime(recorder, mimeType) {
+  return recorder?.mimeType || mimeType || 'default';
+}
+
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /**
- * transcribe(lang, onResult, onError) → stop()
- * Records via MediaRecorder while held and sends audio to /api/stt.
- * Falls back to Web Speech API on any error or 503.
+ * transcribe(lang, onResult, onError, onInterim, onStart, onNotice) → stop()
+ * Picks ONE path at press time:
+ * - Sarvam MediaRecorder + /api/stt if status.stt === true and no earlier failure this session
+ * - Web Speech API otherwise (synchronous start inside pointerdown)
  */
-export function transcribe(lang, onResult, onError) {
-  if (!hasSpeechSupport) {
-    onError(getErrorMsg('default', lang));
-    return () => {};
+export function transcribe(lang, onResult, onError, onInterim, onStart, onNotice) {
+  const status = getCachedApiStatus();
+  const useSarvam = Boolean(status?.stt) && !hasSttSessionFailure() && checkMediaRecorder();
+
+  if (useSarvam) {
+    return startMediaRecorder(lang, onResult, onError, onStart);
   }
 
-  if (hasMediaRecorder && !serverSttUnavailable) {
-    return startMediaRecorder(lang, onResult, onError);
-  }
-
-  return startWebSpeech(lang, onResult, onError);
+  return startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice);
 }

@@ -16,7 +16,7 @@
  * }
  */
 
-import { normalizeText, hasDevanagari } from './normalize.js';
+import { normalizeText } from './normalize.js';
 import { extractNumberAndRest, parseNumberWord } from './numbers.js';
 import { extractUnit } from './units.js';
 import { findItem } from './matcher.js';
