@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    font-size: 20px;
+    line-height: 1.4;
+    background-color: #f8fafc;
+    color: #020617;
+  }
+
+  button,
+  input {
+    font-size: 20px;
+  }
+}

@@ -1,0 +1,221 @@
+/**
+ * BillingScreen.jsx — wired billing screen with confirm, demo, dialog cards, and tap-grid.
+ */
+import { useState, useRef } from 'react';
+import { getStrings } from '../i18n.js';
+import ItemCard from '../components/ItemCard.jsx';
+import PendingQuestionCard from '../components/PendingQuestionCard.jsx';
+import TapGrid from '../components/TapGrid.jsx';
+
+export default function BillingScreen({ lang, billing }) {
+  const t = getStrings(lang);
+  const {
+    bill,
+    heardText,
+    statusMsg,
+    infoMsg,
+    spokenFallbackText,
+    isListening,
+    hasMic,
+    pendingQuestion,
+    showTapGrid,
+    whatsappUrl,
+    demoStepLabel,
+    handleText,
+    confirmBill,
+    startListening,
+    stopListening,
+    runDemo,
+    resetBill,
+    removeItemById,
+    selectFromTapGrid,
+    closeTapGrid,
+  } = billing;
+
+  const [inputText, setInputText] = useState('');
+  const inputRef = useRef(null);
+
+  function submitInput(e) {
+    e.preventDefault();
+    const val = inputText.trim();
+    if (!val) return;
+    handleText(val);
+    setInputText('');
+  }
+
+  function onMicDown(e) {
+    e.preventDefault();
+    startListening();
+  }
+
+  function onMicUp(e) {
+    e.preventDefault();
+    stopListening();
+  }
+
+  return (
+    <section className="space-y-4">
+      {/* Heard text bar */}
+      <div className="bg-white border-2 border-slate-900 rounded-2xl p-4 shadow-sm min-h-[72px]">
+        <p className="text-[20px] font-bold text-slate-700">{t.billing.heardLabel}</p>
+        <p className="mt-1 text-[22px] font-semibold text-slate-950 break-words">
+          {heardText || <span className="text-slate-400">{t.billing.heardPlaceholder}</span>}
+        </p>
+      </div>
+
+      {statusMsg && (
+        <div
+          role="alert"
+          className="bg-red-50 border-2 border-red-600 rounded-2xl p-4 text-[20px] font-semibold text-red-800"
+        >
+          {statusMsg}
+        </div>
+      )}
+
+      {infoMsg && (
+        <div className="bg-emerald-50 border-2 border-emerald-700 rounded-2xl p-4 text-[20px] font-bold text-emerald-950">
+          ✓ {infoMsg}
+        </div>
+      )}
+
+      {whatsappUrl && (
+        <a
+          href={whatsappUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="w-full min-h-[64px] px-5 py-4 rounded-2xl bg-emerald-700 hover:bg-emerald-800 text-white border-2 border-emerald-950 font-extrabold text-[20px] flex items-center justify-center gap-2"
+        >
+          💬 {t.billing.whatsappSendBtn}
+        </a>
+      )}
+
+      {spokenFallbackText && (
+        <div className="bg-amber-50 border-2 border-amber-500 rounded-2xl p-4 text-[20px] font-semibold text-slate-950">
+          🔊 {spokenFallbackText}
+        </div>
+      )}
+
+      <PendingQuestionCard
+        pendingQuestion={pendingQuestion}
+        lang={lang}
+        onAnswer={(ans) => handleText(ans)}
+      />
+
+      {showTapGrid && (
+        <TapGrid
+          lang={lang}
+          onSelect={selectFromTapGrid}
+          onClose={closeTapGrid}
+        />
+      )}
+
+      {bill.items.length === 0 ? (
+        <div className="bg-white border-2 border-slate-300 rounded-2xl p-5 min-h-[140px] flex flex-col justify-center items-center text-center space-y-3">
+          <span className="text-4xl" aria-hidden="true">🧾</span>
+          <p className="text-[20px] font-medium text-slate-800">{t.billing.emptyItems}</p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {bill.items.map((item) => (
+            <ItemCard
+              key={item.id}
+              item={item}
+              lang={lang}
+              onRemove={removeItemById}
+            />
+          ))}
+        </div>
+      )}
+
+      <div
+        className={`rounded-2xl p-5 flex items-center justify-between ${
+          bill.bigNumberFlag
+            ? 'bg-amber-400 text-slate-950 border-2 border-slate-950'
+            : 'bg-slate-950 text-white'
+        }`}
+      >
+        <span className="text-[22px] font-bold">{t.billing.totalLabel}</span>
+        <span className={`text-4xl font-black ${bill.bigNumberFlag ? 'text-slate-950' : 'text-amber-300'}`}>
+          ₹ {bill.total % 1 === 0 ? bill.total : bill.total.toFixed(2)}
+        </span>
+      </div>
+
+      <div className="space-y-3">
+        {hasMic ? (
+          <button
+            type="button"
+            onPointerDown={onMicDown}
+            onPointerUp={onMicUp}
+            onPointerLeave={onMicUp}
+            aria-pressed={isListening}
+            className={`w-full min-h-[76px] px-5 py-4 rounded-2xl border-2 border-slate-950 font-black text-[22px] flex items-center justify-center gap-3 cursor-pointer select-none transition-colors ${
+              isListening
+                ? 'bg-red-600 text-white animate-pulse'
+                : 'bg-amber-400 hover:bg-amber-300 text-slate-950'
+            }`}
+          >
+            <span aria-hidden="true">{isListening ? '🔴' : '🎤'}</span>
+            <span>
+              {isListening
+                ? (lang === 'mr' ? 'ऐकत आहे...' : lang === 'hi' ? 'सुन रहा हूँ...' : 'Sun raha hoon...')
+                : t.billing.holdToTalk}
+            </span>
+          </button>
+        ) : (
+          <div className="bg-slate-200 border-2 border-slate-500 rounded-2xl p-4 text-[20px] font-semibold text-slate-700 text-center">
+            🚫 {lang === 'mr' ? 'माइक उपलब्ध नाही' : lang === 'hi' ? 'माइक उपलब्ध नहीं' : 'Mic available nahi'}
+          </div>
+        )}
+
+        <form onSubmit={submitInput} className="flex gap-2">
+          <input
+            ref={inputRef}
+            type="text"
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            placeholder={t.billing.inputPlaceholder}
+            aria-label={t.billing.inputPlaceholder}
+            className="flex-1 min-h-[64px] px-4 py-3 rounded-2xl bg-white text-slate-950 placeholder:text-slate-500 border-2 border-slate-900 text-[20px] font-semibold"
+          />
+          <button
+            type="submit"
+            aria-label="Submit"
+            className="min-h-[64px] px-5 rounded-2xl bg-slate-950 text-amber-300 font-black text-[22px] border-2 border-slate-900 cursor-pointer"
+          >
+            →
+          </button>
+        </form>
+
+        <div className="grid grid-cols-1 gap-3">
+          <button
+            type="button"
+            onClick={confirmBill}
+            disabled={bill.items.length === 0}
+            className="w-full min-h-[68px] px-5 py-4 rounded-2xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white border-2 border-emerald-950 font-extrabold text-[22px] cursor-pointer"
+          >
+            ✓ {t.billing.confirmBtn}
+          </button>
+
+          <button
+            type="button"
+            onClick={runDemo}
+            className="w-full min-h-[64px] px-5 py-3 rounded-2xl bg-white hover:bg-slate-100 text-slate-950 border-2 border-slate-900 font-bold text-[20px] cursor-pointer flex items-center justify-between"
+          >
+            <span>▶ {t.billing.demoBtn}</span>
+            <span className="text-[20px] font-extrabold text-slate-700">{demoStepLabel}</span>
+          </button>
+
+          {bill.items.length > 0 && (
+            <button
+              type="button"
+              onClick={resetBill}
+              className="w-full min-h-[64px] px-5 py-3 rounded-2xl bg-red-50 hover:bg-red-100 text-red-800 border-2 border-red-600 font-bold text-[20px] cursor-pointer"
+            >
+              🗑 {lang === 'mr' ? 'बिल रद्द करा' : lang === 'hi' ? 'बिल रद्द करें' : 'Bill reset karein'}
+            </button>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
