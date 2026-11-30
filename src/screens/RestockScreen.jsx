@@ -95,6 +95,7 @@ export default function RestockScreen({ lang, store, billing }) {
       <PendingQuestionCard
         pendingQuestion={pendingQuestion}
         lang={lang}
+        isListening={isListening}
         onAnswer={(ans) => handleText(ans)}
       />
 

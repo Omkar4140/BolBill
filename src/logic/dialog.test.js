@@ -13,9 +13,12 @@ import {
   askLowConf,
   askBigNumber,
   askUnknownItem,
-  askCustomer,
+  askPostConfirmPayment,
   askRestockConfirm,
   askMissingPrice,
+  askPaymentConfirm,
+  parsePhoneDigits,
+  formatPhoneGroup5,
   recordFailure,
   resetFailureCount,
   resolveDialog,
@@ -319,40 +322,112 @@ describe('clearDialog', () => {
 });
 
 // ---------------------------------------------------------------------------
-// ASK_CUSTOMER & ASK_WHATSAPP
+// Post-confirm hands-free flow & phone digit-word parser
 // ---------------------------------------------------------------------------
-describe('askCustomer / askWhatsapp', () => {
+describe('parsePhoneDigits (Roman & Devanagari)', () => {
+  it('parses Roman digit words to 10-digit number', () => {
+    const { phone } = parsePhoneDigits('nau aath saat chhe paanch chaar teen do ek shunya');
+    assert.equal(phone, '9876543210');
+    assert.equal(formatPhoneGroup5(phone), '98765 43210');
+  });
+
+  it('parses Devanagari digit words to 10-digit number', () => {
+    const { phone } = parsePhoneDigits('नौ आठ सात छः पांच चार तीन दो एक शून्य');
+    assert.equal(phone, '9876543210');
+  });
+
+  it('parses Devanagari numerals and +91 prefix', () => {
+    assert.equal(parsePhoneDigits('९८७६५४३२१०').phone, '9876543210');
+    assert.equal(parsePhoneDigits('+91 98765 43210').phone, '9876543210');
+  });
+
+  it('supports double/डबल and returns null for fewer than 10 digits', () => {
+    assert.equal(parsePhoneDigits('nau double aath saat chhe paanch chaar teen do ek').phone, '9887654321');
+    assert.equal(parsePhoneDigits('98765').phone, null);
+  });
+});
+
+describe('post-confirm hands-free dialog flow', () => {
   const sale = { id: 'bill-1', items: [{ id: 'atta', name: 'Atta', qty: 2, unit: 'kg', subtotal: 90 }], total: 90 };
 
-  it('asks "किसके नाम?"', () => {
-    const { response } = askCustomer(createDialog(), sale);
-    assert.equal(response.questionType, Q.ASK_CUSTOMER);
-    assert.ok(response.question.includes('किसके नाम'));
+  it('starts with total in words and asks Cash or Udhaar', () => {
+    const { state, response } = askPostConfirmPayment(createDialog(), sale, ['Ramesh']);
+    assert.equal(state.pending, Q.CONFIRM_PAYMENT);
+    assert.equal(response.questionType, Q.CONFIRM_PAYMENT);
+    assert.ok(response.question.includes('नब्बे रुपये'));
+    assert.ok(response.question.includes('कैश या उधार'));
   });
 
-  it('"cash" → confirm_cash', () => {
-    const { state } = askCustomer(createDialog(), sale);
-    const r = resolveDialog(state, 'cash');
-    assert.equal(r.action, 'confirm_cash');
-    assert.equal(r.clearPending, true);
+  it('cash flow supports skipping customer with "chhod do" and skipping send bill', () => {
+    const { state: s0 } = askPostConfirmPayment(createDialog(), sale, ['Ramesh']);
+    const r1 = resolveDialog(s0, 'cash');
+    assert.equal(r1.action, 'set_payment_mode');
+    assert.equal(r1._nextState.pending, Q.CONFIRM_CUSTOMER);
+    assert.ok(r1.spokenReply.includes('छोड़ दो'));
+
+    const r2 = resolveDialog(r1._nextState, 'छोड़ दो');
+    assert.equal(r2._nextState.pending, Q.ASK_SEND_BILL);
+    assert.equal(r2._nextState.customer, null);
+    assert.ok(r2.spokenReply.includes('बिल भेजना है'));
+
+    const r3 = resolveDialog(r2._nextState, 'nahi');
+    assert.equal(r3.action, 'finish_post_confirm');
+    assert.equal(r3.spokenReply, 'ठीक है। अगला ग्राहक।');
+    assert.equal(r3.clearPending, true);
   });
 
-  it('"Ramesh ke naam pe likho" → confirm_udhaar with Ramesh', () => {
-    const { state } = askCustomer(createDialog(), sale);
-    const r = resolveDialog(state, 'Ramesh ke naam pe likho');
-    assert.equal(r.action, 'confirm_udhaar');
-    assert.equal(r.payload.customer, 'Ramesh');
+  it('udhaar requires customer name, fuzzy-matches existing customer, then sends WhatsApp after permission', () => {
+    const { state: s0 } = askPostConfirmPayment(createDialog(), sale, ['Ramesh']);
+    const r1 = resolveDialog(s0, 'उधार');
+    assert.equal(r1._nextState.pending, Q.CONFIRM_CUSTOMER);
+    assert.equal(r1.spokenReply, 'किसके नाम पर लिखूँ?');
+
+    // Cannot skip name on udhaar
+    const rSkip = resolveDialog(r1._nextState, 'chhod do');
+    assert.equal(rSkip.action, 'retry');
+    assert.equal(rSkip.clearPending, false);
+
+    // Fuzzy match "Ramsh" -> "Ramesh"
+    const rName = resolveDialog(r1._nextState, 'Ramsh');
+    assert.equal(rName._nextState.pending, Q.CONFIRM_CUSTOMER_CHECK);
+    assert.equal(rName._nextState.matchedCustomer, 'Ramesh');
+    assert.ok(rName.spokenReply.includes('Ramesh के नाम पर लिख दूँ'));
+
+    const rCheck = resolveDialog(rName._nextState, 'haan');
+    assert.equal(rCheck.action, 'save_customer');
+    assert.equal(rCheck.payload.customer, 'Ramesh');
+    assert.equal(rCheck._nextState.pending, Q.ASK_SEND_BILL);
+
+    const rSend = resolveDialog(rCheck._nextState, 'हाँ');
+    assert.equal(rSend._nextState.pending, Q.ASK_PHONE);
+
+    const rPhone = resolveDialog(rSend._nextState, 'nau aath saat chhe paanch chaar teen do ek shunya');
+    assert.equal(rPhone._nextState.pending, Q.CONFIRM_PHONE);
+    assert.equal(rPhone.spokenReply, '98765 43210, सही है?');
+
+    const rPhoneOk = resolveDialog(rPhone._nextState, 'haan');
+    assert.equal(rPhoneOk._nextState.pending, Q.ASK_WHATSAPP);
+    assert.ok(rPhoneOk.spokenReply.includes('इजाज़त'));
+
+    const rPerm = resolveDialog(rPhoneOk._nextState, 'haan');
+    assert.equal(rPerm.action, 'share_bill');
+    assert.equal(rPerm.payload.phone, '9876543210');
+    assert.equal(rPerm.payload.customer, 'Ramesh');
+    assert.equal(rPerm.spokenReply, 'ठीक है। अगला ग्राहक।');
+    assert.equal(rPerm.clearPending, true);
   });
 
-  it('10-digit phone asks WhatsApp permission, then "haan" opens whatsapp', () => {
-    const { state } = askCustomer(createDialog(), sale);
-    const r1 = resolveDialog(state, '9876543210');
-    assert.equal(r1._nextState.pending, Q.ASK_WHATSAPP);
-    assert.ok(r1.spokenReply.includes('इजाज़त'));
+  it('supports "dobara boliye" repeat and "rehne do" cancel keeping bill saved', () => {
+    const { state: s0 } = askPostConfirmPayment(createDialog(), sale, []);
+    const rRep = resolveDialog(s0, 'dobara boliye');
+    assert.equal(rRep.action, 'repeat');
+    assert.equal(rRep.spokenReply, s0.lastQuestion);
+    assert.equal(rRep.clearPending, false);
 
-    const r2 = resolveDialog(r1._nextState, 'haan');
-    assert.equal(r2.action, 'open_whatsapp');
-    assert.equal(r2.payload.phone, '9876543210');
+    const rCan = resolveDialog(s0, 'rehne do');
+    assert.equal(rCan.action, 'cancel_post_confirm');
+    assert.equal(rCan.spokenReply, 'ठीक है। अगला ग्राहक।');
+    assert.equal(rCan.clearPending, true);
   });
 });
 
@@ -380,5 +455,20 @@ describe('askRestockConfirm / askMissingPrice', () => {
     assert.equal(r.action, 'set_missing_price');
     assert.equal(r.payload.price, 15);
     assert.equal(r.payload.qty, 2);
+  });
+
+  it('payment confirm says remaining due and confirms on "haan"', () => {
+    const { state, response } = askPaymentConfirm(createDialog(), 'रमेश', 200, 350);
+    assert.equal(response.questionType, Q.PAYMENT_CONFIRM);
+    assert.equal(response.question, 'रमेश से 200 रुपये मिले। बाकी 150। सही है?');
+
+    const rYes = resolveDialog(state, 'haan');
+    assert.equal(rYes.action, 'confirm_payment_received');
+    assert.equal(rYes.payload.amount, 200);
+    assert.equal(rYes.clearPending, true);
+
+    const rNo = resolveDialog(state, 'nahi');
+    assert.equal(rNo.action, 'cancel');
+    assert.equal(rNo.clearPending, true);
   });
 });

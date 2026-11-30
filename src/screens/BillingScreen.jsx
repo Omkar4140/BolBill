@@ -21,6 +21,8 @@ export default function BillingScreen({ lang, billing }) {
     pendingQuestion,
     showTapGrid,
     whatsappUrl,
+    shareInfo,
+    shareReceipt,
     demoStepLabel,
     handleText,
     confirmBill,
@@ -80,6 +82,16 @@ export default function BillingScreen({ lang, billing }) {
         </a>
       )}
 
+      {shareInfo && (
+        <button
+          type="button"
+          onClick={shareReceipt}
+          className="w-full min-h-[64px] px-5 py-4 rounded-2xl bg-slate-950 hover:bg-slate-800 text-amber-300 border-2 border-slate-950 font-extrabold text-[20px] flex items-center justify-center gap-2 cursor-pointer"
+        >
+          📤 {lang === 'mr' ? 'पावती शेअर / कॉपी करा' : lang === 'hi' ? 'रसीद शेयर / कॉपी करें' : 'Share / Copy Receipt Link'}
+        </button>
+      )}
+
       {spokenFallbackText && (
         <div className="bg-amber-50 border-2 border-amber-500 rounded-2xl p-4 text-[20px] font-semibold text-slate-950">
           🔊 {spokenFallbackText}
@@ -89,6 +101,7 @@ export default function BillingScreen({ lang, billing }) {
       <PendingQuestionCard
         pendingQuestion={pendingQuestion}
         lang={lang}
+        isListening={isListening}
         onAnswer={(ans) => handleText(ans)}
       />
 

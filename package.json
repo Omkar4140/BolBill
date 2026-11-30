@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node server.js",
-    "test": "node --test src/logic/logic.test.js src/logic/dialog.test.js src/voice/voice.test.js"
+    "test": "node --test src/logic/logic.test.js src/logic/dialog.test.js src/logic/receipt.test.js src/voice/voice.test.js src/store.test.js"
   },
   "dependencies": {
     "express": "^5.1.0",

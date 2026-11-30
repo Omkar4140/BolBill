@@ -133,7 +133,9 @@ function arrayBufferToBase64(buffer) {
 
 // ── Path A: Web Speech API only (synchronous start inside pointerdown) ────────
 
-function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
+function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice, options = {}) {
+  const { autoMode = false, silenceTimeoutMs = 8000, onTimeout = null } = options;
+
   if (!checkWebSpeech()) {
     const code = typeof navigator !== 'undefined' && navigator.onLine === false
       ? 'network'
@@ -144,13 +146,13 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
     return () => {};
   }
 
-  setDebugPath('webspeech');
+  setDebugPath(autoMode ? 'webspeech-auto' : 'webspeech');
   const SpeechRecognition =
     window.SpeechRecognition || window.webkitSpeechRecognition;
 
   let activeLang = SPEECH_LANG[lang] ?? 'hi-IN';
   let triedHindiFallback = false;
-  let held = true;
+  let held = !autoMode;
   let finished = false;
   let audioStarted = false;
   let restarting = false;
@@ -162,6 +164,7 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
   let latestInterim = '';
   let pendingError = null;
   let releaseTimer = null;
+  let silenceTimer = null;
   let currentRec = null;
 
   const clearReleaseTimer = () => {
@@ -171,18 +174,58 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
     }
   };
 
+  const clearSilenceTimer = () => {
+    if (silenceTimer) {
+      clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+  };
+
+  const armSilenceTimer = () => {
+    if (!autoMode || finished) return;
+    clearSilenceTimer();
+    silenceTimer = setTimeout(() => {
+      if (finished) return;
+      logDebug('auto-silence-timeout', `${silenceTimeoutMs}ms`);
+      const bestText = [accumulatedFinal, sessionFinal, latestInterim].filter(Boolean).join(' ').trim();
+      finished = true;
+      clearReleaseTimer();
+      try {
+        currentRec?.abort?.();
+      } catch {
+        // ignore
+      }
+      if (bestText) {
+        onResult(bestText);
+      } else {
+        onTimeout?.();
+      }
+    }, silenceTimeoutMs);
+  };
+
   const finishSuccess = (text) => {
     if (finished) return;
     finished = true;
     clearReleaseTimer();
+    clearSilenceTimer();
     logDebug('ws-result', `"${text}"`);
     onResult(text);
+  };
+
+  const finishTimeout = () => {
+    if (finished) return;
+    finished = true;
+    clearReleaseTimer();
+    clearSilenceTimer();
+    logDebug('ws-timeout-silent', 'no speech in auto mode');
+    onTimeout?.();
   };
 
   const finishError = (code) => {
     if (finished) return;
     finished = true;
     clearReleaseTimer();
+    clearSilenceTimer();
     const msg = getErrorMsg(code, lang);
     logDebug('ws-error', `${code}: ${msg}`);
     onError(msg);
@@ -206,6 +249,7 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
       if (!finished && !audioStarted) {
         audioStarted = true;
         onStart?.();
+        armSilenceTimer();
       }
     };
 
@@ -233,6 +277,7 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
       if (liveText) {
         logDebug('ws-interim', liveText);
         onInterim?.(liveText);
+        if (autoMode) armSilenceTimer();
       }
 
       if (!held && sessionFinal) {
@@ -265,6 +310,11 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
         return;
       }
 
+      if (code === 'no-speech' && autoMode) {
+        finishTimeout();
+        return;
+      }
+
       if (code === 'aborted' && (restarting || !held)) {
         return;
       }
@@ -286,7 +336,7 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
         sessionFinal = '';
       }
 
-      if (restarting && (held || waitingHindiRetry)) {
+      if (restarting && (held || waitingHindiRetry || autoMode)) {
         spawnRecognition(activeLang);
         return;
       }
@@ -302,7 +352,7 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
       }
 
       const elapsed = Date.now() - pressTime;
-      if (elapsed < MIN_HOLD_MS && !waitingHindiRetry) {
+      if (!autoMode && elapsed < MIN_HOLD_MS && !waitingHindiRetry) {
         finished = true;
         clearReleaseTimer();
         logDebug('ws-short-hold', `${elapsed}ms < ${MIN_HOLD_MS}ms ignored`);
@@ -312,6 +362,11 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
       const bestText = [accumulatedFinal, latestInterim].filter(Boolean).join(' ').trim();
       if (bestText) {
         finishSuccess(bestText);
+        return;
+      }
+
+      if (autoMode) {
+        finishTimeout();
         return;
       }
 
@@ -349,6 +404,7 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
     try {
       logDebug('ws-start', targetLang);
       rec.start();
+      armSilenceTimer();
       return true;
     } catch (err) {
       logDebug('ws-start-err', err?.message || 'start failed');
@@ -359,15 +415,27 @@ function startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice) {
 
   spawnRecognition(activeLang);
 
-  return function stopWebSpeech() {
+  return function stopWebSpeech(cancelOnly = false) {
     if (finished) return;
     held = false;
+    if (cancelOnly) {
+      finished = true;
+      clearReleaseTimer();
+      clearSilenceTimer();
+      try {
+        currentRec?.abort?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
     const elapsed = Date.now() - pressTime;
     logDebug('ws-stop', `elapsed=${elapsed}ms`);
 
-    if (elapsed < MIN_HOLD_MS) {
+    if (!autoMode && elapsed < MIN_HOLD_MS) {
       finished = true;
       clearReleaseTimer();
+      clearSilenceTimer();
       try {
         currentRec?.abort?.();
       } catch {
@@ -419,19 +487,27 @@ async function sendToStt(blob, mimeType, lang, durationMs) {
   return typeof data?.transcript === 'string' ? data.transcript : '';
 }
 
-function startMediaRecorder(lang, onResult, onError, onStart) {
-  setDebugPath('sarvam-mediarecorder');
+function startMediaRecorder(lang, onResult, onError, onStart, options = {}) {
+  const { autoMode = false, silenceTimeoutMs = 8000, onTimeout = null } = options;
+  setDebugPath(autoMode ? 'sarvam-mediarecorder-auto' : 'sarvam-mediarecorder');
   let active = true;
+  let cancelled = false;
   let recorder = null;
   let stream = null;
   let maxTimer = null;
+  let silenceMonitorCleanup = null;
   let startTime = Date.now();
+  let autoSilenceTriggered = false;
   const chunks = [];
 
   const cleanupStream = () => {
     if (maxTimer) {
       clearTimeout(maxTimer);
       maxTimer = null;
+    }
+    if (silenceMonitorCleanup) {
+      silenceMonitorCleanup();
+      silenceMonitorCleanup = null;
     }
     if (stream) {
       stream.getTracks().forEach((track) => track.stop());
@@ -441,7 +517,7 @@ function startMediaRecorder(lang, onResult, onError, onStart) {
 
   navigator.mediaDevices.getUserMedia({ audio: true })
     .then((mediaStream) => {
-      if (!active) {
+      if (!active || cancelled) {
         mediaStream.getTracks().forEach((track) => track.stop());
         return;
       }
@@ -477,7 +553,7 @@ function startMediaRecorder(lang, onResult, onError, onStart) {
 
       recorder.onstart = () => {
         logDebug('mr-audiostart', resolvedLogMime(recorder, mimeType));
-        if (active && recorder?.state === 'recording') {
+        if (active && !cancelled && recorder?.state === 'recording') {
           onStart?.();
         }
       };
@@ -487,13 +563,25 @@ function startMediaRecorder(lang, onResult, onError, onStart) {
         const resolvedMime = recorder?.mimeType || mimeType || 'audio/webm';
         cleanupStream();
 
-        if (elapsed < MIN_HOLD_MS) {
+        if (cancelled) return;
+
+        if (autoSilenceTriggered) {
+          logDebug('mr-auto-silence', `${silenceTimeoutMs}ms`);
+          onTimeout?.();
+          return;
+        }
+
+        if (!autoMode && elapsed < MIN_HOLD_MS) {
           logDebug('mr-short-hold', `${elapsed}ms < ${MIN_HOLD_MS}ms ignored`);
           return;
         }
 
         const blob = new Blob(chunks, { type: resolvedMime });
         if (!blob.size) {
+          if (autoMode) {
+            onTimeout?.();
+            return;
+          }
           markSttSessionFailure();
           logDebug('mr-empty-blob', '0 bytes');
           onError(getErrorMsg('stt-failed', lang));
@@ -512,15 +600,73 @@ function startMediaRecorder(lang, onResult, onError, onStart) {
       };
 
       recorder.start();
-      maxTimer = setTimeout(() => {
-        if (recorder && recorder.state === 'recording') {
-          recorder.stop();
+
+      if (autoMode) {
+        // Auto-stop after 8s of silence, or 1.2s trailing silence after speech onset.
+        let heardSpeech = false;
+        let lastSpeechAt = Date.now();
+        let intervalId = null;
+        let audioCtx = null;
+
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx) {
+            audioCtx = new Ctx();
+            const src = audioCtx.createMediaStreamSource(stream);
+            const analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 512;
+            src.connect(analyser);
+            const buf = new Uint8Array(analyser.fftSize);
+
+            intervalId = setInterval(() => {
+              if (!recorder || recorder.state !== 'recording') return;
+              analyser.getByteTimeDomainData(buf);
+              let sum = 0;
+              for (let i = 0; i < buf.length; i += 1) {
+                const v = (buf[i] - 128) / 128;
+                sum += v * v;
+              }
+              const rms = Math.sqrt(sum / buf.length);
+              const now = Date.now();
+              if (rms > 0.025) {
+                heardSpeech = true;
+                lastSpeechAt = now;
+              } else if (heardSpeech && now - lastSpeechAt >= 1200) {
+                recorder.stop();
+              } else if (!heardSpeech && now - startTime >= silenceTimeoutMs) {
+                autoSilenceTriggered = true;
+                recorder.stop();
+              }
+            }, 120);
+          }
+        } catch {
+          // AudioContext unavailable — fall back to timeout below
         }
-      }, MAX_HOLD_MS);
+
+        silenceMonitorCleanup = () => {
+          if (intervalId) clearInterval(intervalId);
+          if (audioCtx) {
+            audioCtx.close().catch(() => {});
+          }
+        };
+
+        maxTimer = setTimeout(() => {
+          if (recorder && recorder.state === 'recording') {
+            if (!heardSpeech) autoSilenceTriggered = true;
+            recorder.stop();
+          }
+        }, silenceTimeoutMs);
+      } else {
+        maxTimer = setTimeout(() => {
+          if (recorder && recorder.state === 'recording') {
+            recorder.stop();
+          }
+        }, MAX_HOLD_MS);
+      }
     })
     .catch((err) => {
       cleanupStream();
-      if (!active) return;
+      if (!active || cancelled) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         logDebug('mr-perm-denied', err?.name);
         onError(getErrorMsg('not-allowed', lang));
@@ -531,16 +677,17 @@ function startMediaRecorder(lang, onResult, onError, onStart) {
       onError(getErrorMsg('audio-capture', lang));
     });
 
-  return function stopMediaRecorder() {
+  return function stopMediaRecorder(cancelOnly = false) {
     active = false;
-    logDebug('mr-stop', `elapsed=${Date.now() - startTime}ms`);
+    if (cancelOnly) cancelled = true;
+    logDebug('mr-stop', `elapsed=${Date.now() - startTime}ms cancel=${cancelOnly}`);
     if (recorder && recorder.state === 'recording') {
       try {
         recorder.stop();
       } catch {
         cleanupStream();
       }
-    } else if (Date.now() - startTime < MIN_HOLD_MS) {
+    } else if (cancelOnly || (!autoMode && Date.now() - startTime < MIN_HOLD_MS)) {
       cleanupStream();
     }
   };
@@ -553,18 +700,30 @@ function resolvedLogMime(recorder, mimeType) {
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /**
- * transcribe(lang, onResult, onError, onInterim, onStart, onNotice) → stop()
- * Picks ONE path at press time:
+ * transcribe(lang, onResult, onError, onInterim, onStart, onNotice, options) → stop()
+ * Picks ONE path at press/start time:
  * - Sarvam MediaRecorder + /api/stt if status.stt === true and no earlier failure this session
  * - Web Speech API otherwise (synchronous start inside pointerdown)
  */
-export function transcribe(lang, onResult, onError, onInterim, onStart, onNotice) {
+export function transcribe(lang, onResult, onError, onInterim, onStart, onNotice, options = {}) {
   const status = getCachedApiStatus();
   const useSarvam = Boolean(status?.stt) && !hasSttSessionFailure() && checkMediaRecorder();
 
   if (useSarvam) {
-    return startMediaRecorder(lang, onResult, onError, onStart);
+    return startMediaRecorder(lang, onResult, onError, onStart, options);
   }
 
-  return startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice);
+  return startWebSpeech(lang, onResult, onError, onInterim, onStart, onNotice, options);
+}
+
+/**
+ * Hands-free single-utterance auto-listen using the exact same capture path.
+ * Automatically stops after ~8s of silence and triggers onTimeout (show tap buttons).
+ */
+export function listenAuto(lang, { onResult, onError, onInterim, onStart, onNotice, onTimeout, timeoutMs = 8000 }) {
+  return transcribe(lang, onResult, onError, onInterim, onStart, onNotice, {
+    autoMode: true,
+    silenceTimeoutMs: timeoutMs,
+    onTimeout,
+  });
 }

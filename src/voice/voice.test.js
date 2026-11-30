@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 
 import { statusHandler } from '../../lib/handlers.js';
 import { _resetApiStatusForTests } from './apiStatus.js';
-import { transcribe } from './transcribe.js';
+import { transcribe, listenAuto } from './transcribe.js';
+import { speak } from './speak.js';
 
 function createSessionStorageMock() {
   const store = new Map();
@@ -251,5 +252,44 @@ describe('transcribe single-path & Web Speech behavior', () => {
     } finally {
       Date.now = origNow;
     }
+  });
+
+  it('listenAuto uses Web Speech without button hold and stops on silence timeout', async () => {
+    let timedOut = false;
+    const stop = listenAuto('hi', {
+      timeoutMs: 30,
+      onResult: () => {},
+      onError: () => {},
+      onTimeout: () => { timedOut = true; },
+    });
+    assert.equal(instances.length, 1);
+    assert.equal(instances[0].started, true);
+    instances[0].onaudiostart();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(timedOut, true);
+    assert.equal(instances[0].aborted, true);
+    stop();
+  });
+
+  it('speak() returns a Promise resolving only when speechSynthesis onend fires', async () => {
+    let spokenUtter = null;
+    globalThis.SpeechSynthesisUtterance = class {
+      constructor(t) { this.text = t; }
+    };
+    globalThis.window.speechSynthesis = {
+      getVoices: () => [{ lang: 'hi-IN' }],
+      cancel: () => {},
+      speak: (u) => { spokenUtter = u; },
+      addEventListener: () => {},
+    };
+
+    let resolved = false;
+    const p = speak('बिल बन गया।', 'hi').then(() => { resolved = true; });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(resolved, false);
+    assert.ok(spokenUtter);
+    spokenUtter.onend();
+    await p;
+    assert.equal(resolved, true);
   });
 });

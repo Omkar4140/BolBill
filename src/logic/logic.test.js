@@ -258,6 +258,16 @@ describe('parser – demo sentences Devanagari', () => {
     assert.equal(atta.qty, 2);
   });
 
+  it('Demo 2 Devanagari: "दोन किलो साखर आणि एक डझन अंडी द्या"', () => {
+    const r = parseUtterance('दोन किलो साखर आणि एक डझन अंडी द्या');
+    assert.equal(r.intent, 'bill');
+    assert.equal(r.items.length, 2);
+    assert.equal(r.items[0].name, 'Sugar');
+    assert.equal(r.items[0].qty, 2);
+    assert.equal(r.items[1].name, 'Eggs');
+    assert.equal(r.items[1].unit, 'dozen');
+  });
+
   it('Demo 3 Devanagari: "तीन मैगी और आधा किलो चाय पत्ती"', () => {
     const r = parseUtterance('तीन मैगी और आधा किलो चाय पत्ती');
     assert.equal(r.intent, 'bill');
@@ -391,6 +401,31 @@ describe('parser – edge cases', () => {
     assert.equal(r.intent, 'price_update');
     assert.equal(r.items[0]?.id, 'atta');
     assert.equal(r.items[0]?.price, 250);
+  });
+
+  it('payment_received Roman: "Ramesh ne 200 diye"', () => {
+    const r = parseUtterance('Ramesh ne 200 diye');
+    assert.equal(r.intent, 'payment_received');
+    assert.equal(r.customer, 'Ramesh');
+    assert.equal(r.amount, 200);
+  });
+
+  it('payment_received mixed/Devanagari: "Ramesh से 200 मिले" and "रमेश के २०० जमा"', () => {
+    const r1 = parseUtterance('Ramesh से 200 मिले');
+    assert.equal(r1.intent, 'payment_received');
+    assert.equal(r1.customer, 'Ramesh');
+    assert.equal(r1.amount, 200);
+
+    const r2 = parseUtterance('रमेश के २०० जमा');
+    assert.equal(r2.intent, 'payment_received');
+    assert.equal(r2.customer, 'रमेश');
+    assert.equal(r2.amount, 200);
+  });
+
+  it('cash query: "आज कितना कैश आया" → summary cash', () => {
+    const r = parseUtterance('आज कितना कैश आया');
+    assert.equal(r.intent, 'summary');
+    assert.equal(r.summary_type, 'cash');
   });
 });
 

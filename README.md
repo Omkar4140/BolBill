@@ -30,6 +30,14 @@ On the Billing screen, tap the **Demo** button repeatedly to step through 6 buil
 
 Focus the **"Boliye ya likhiye"** input box on the Billing screen and dictate directly into it using Wispr Flow (Devanagari, Roman, or mixed), then press **Enter** / **→** to run the exact same parsing and billing pipeline.
 
+## Debugging on a phone (`?debug=1`)
+
+Open the app with `?debug=1` in the URL (for example `http://localhost:3000/?debug=1`) to display an on-screen debug panel logging `/api/status` booleans, the chosen voice capture path, speech events, errors, and API HTTP status codes without needing desktop DevTools.
+
+## Shareable receipt links & WhatsApp note
+
+Receipt links (`/#/r/<payload>`) store the bill data directly inside the URL hash using base64url encoding (no database is used, so anyone with the link can view that receipt). Sending real PDF attachments and automated promotions directly inside WhatsApp requires the WhatsApp Business Platform API, which is planned as a future step.
+
 ## Enabling optional API keys
 
 All optional keys have empty defaults; missing keys return `503 {"error":"key not set"}` and fall back gracefully. See `.env.example` for the variable names:

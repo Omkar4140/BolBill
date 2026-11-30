@@ -16,8 +16,8 @@
  * }
  */
 
-import { normalizeText } from './normalize.js';
-import { extractNumberAndRest, parseNumberWord } from './numbers.js';
+import { normalizeText, convertDevaDigits } from './normalize.js';
+import { extractNumberAndRest, parseNumberWord, parseNumberTokens } from './numbers.js';
 import { extractUnit } from './units.js';
 import { findItem } from './matcher.js';
 
@@ -52,8 +52,18 @@ const CONFIRM_PATTERNS = ['pakka', 'pakka hai', 'theek hai', 'theek', 'पक्
 // --- cancel ---
 const CANCEL_PATTERNS = ['cancel', 'band karo', 'mat karo', 'nahi chahiye', 'रद्द', 'बंद करो'];
 
-// --- summary ---
+// --- summary & cash query ---
+const CASH_QUERY_PATTERNS = ['kitna cash', 'cash aaya', 'cash hua', 'कितना कैश', 'कैश आया', 'कैश कितना', 'नकद आया', 'रोख किती'];
 const SUMMARY_PATTERNS = ['hisaab', 'hisab', 'summary', 'report', 'हिसाब', 'हिशोब', 'सारांश'];
+
+// --- payment received: "Ramesh ne 200 diye", "Ramesh से 200 मिले", "Ramesh ke 200 jama" ---
+const PAYMENT_RECEIVED_WORDS = new Set([
+  'diye', 'diya', 'mile', 'mila', 'jama', 'paid',
+  'दिए', 'दिया', 'मिले', 'मिला', 'जमा', 'मिळाले', 'दिले',
+]);
+const PAYMENT_CONNECTORS = new Set([
+  'ne', 'se', 'ke', 'ka', 'ki', 'kadun', 'को', 'ने', 'से', 'के', 'का', 'की', 'कडून',
+]);
 
 // --- restock: "add karo", "jodo", etc. ---
 const RESTOCK_PATTERNS = ['add karo', 'add kar', 'jodo', 'joda', 'jodat', 'stock mein', 'maal aaya', 'जोड़ो', 'जोडा', 'स्टॉक मे', 'माल आया'];
@@ -79,6 +89,19 @@ const AUR_TRAILING_RE = /\bek\s+aur\s*$|\bek\s+और\s*$|\bआणि\s*$/i;
 // Parse a single item phrase: "do kilo atta"
 // Returns item object or null
 // ---------------------------------------------------------------------------
+const TRAILING_FILLERS = new Set([
+  'dya', 'द्या', 'dedo', 'dena', 'देना', 'chahiye', 'चाहिए',
+  'hava', 'हवा', 'pahije', 'पाहिजे', 'please', 'pls', 'de', 'दे', 'do', 'दो',
+]);
+
+function stripTrailingFillers(tokens) {
+  const out = [...tokens];
+  while (out.length > 1 && TRAILING_FILLERS.has(out[out.length - 1])) {
+    out.pop();
+  }
+  return out;
+}
+
 function parseItemPhrase(tokens) {
   if (!tokens.length) return null;
 
@@ -92,9 +115,12 @@ function parseItemPhrase(tokens) {
   }
 
   // 2. Extract unit
-  const { unit, rest: itemTokens } = extractUnit(rest);
+  const { unit, rest: rawItemTokens } = extractUnit(rest);
 
-  // 3. Match item name from remaining tokens
+  // 3. Strip trailing polite request words ("dya", "द्या", "de do", "chahiye")
+  const itemTokens = stripTrailingFillers(rawItemTokens);
+
+  // 4. Match item name from remaining tokens
   const query = itemTokens.join(' ');
   if (!query) return null;
 
@@ -185,11 +211,67 @@ export function parseUtterance(text, context = {}) {
     return result;
   }
 
-  // --- summary ---
+  // --- cash query ("आज कितना कैश आया") & summary ---
+  if (containsAny(norm, CASH_QUERY_PATTERNS)) {
+    result.intent = 'summary';
+    result.summary_type = 'cash';
+    result.confidence = 0.9;
+    return result;
+  }
+
   if (containsAny(norm, SUMMARY_PATTERNS)) {
     result.intent = 'summary';
     result.confidence = 0.9;
     return result;
+  }
+
+  // --- payment received: "Ramesh ne 200 diye", "रमेश से 200 मिले" ---
+  const hasPaymentWord = tokens.some((t) => PAYMENT_RECEIVED_WORDS.has(t)) ||
+    containsAny(norm, ['wapas diye', 'jama kiye', 'jama karo', 'payment received', 'वापस दिए', 'जमा किए']);
+
+  if (hasPaymentWord && !containsAny(norm, UDHAAR_PATTERNS)) {
+    let amount = null;
+    const digitMatch = norm.match(/\b(\d+(?:\.\d+)?)\b/);
+    if (digitMatch) {
+      amount = parseFloat(digitMatch[1]);
+    } else {
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (parseNumberWord(tokens[i]) !== null) {
+          const parsed = parseNumberTokens(tokens.slice(i));
+          if (parsed && parsed.value > 0) {
+            amount = parsed.value;
+            break;
+          }
+        }
+      }
+    }
+
+    // Extract customer name cleanly (preserve Roman capitalization from raw text)
+    const rawClean = convertDevaDigits(text).replace(/[।,.!?]+/g, ' ').trim();
+    const rawTokens = rawClean.split(/\s+/).filter(Boolean);
+    const nameTokens = [];
+    for (let i = 0; i < rawTokens.length; i += 1) {
+      const low = rawTokens[i].toLowerCase();
+      if (
+        PAYMENT_CONNECTORS.has(low) ||
+        PAYMENT_RECEIVED_WORDS.has(low) ||
+        /^\d+(?:\.\d+)?$/.test(low) ||
+        parseNumberWord(low) !== null
+      ) {
+        break;
+      }
+      nameTokens.push(rawTokens[i]);
+    }
+    const customer = nameTokens.join(' ').trim() || null;
+
+    if (customer && amount && amount > 0) {
+      result.intent = 'payment_received';
+      result.customer = customer;
+      result.amount = amount;
+      result.payment_mode = 'cash';
+      result.confidence = 0.9;
+      return result;
+    }
   }
 
   // --- udhaar: "Ramesh ke naam pe likho" ---

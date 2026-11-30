@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { getStrings } from '../i18n.js';
 import { getCatalogueItems, updateItemPrice } from '../store.js';
 import HoldToTalkButton from '../components/HoldToTalkButton.jsx';
+import ShopProfileCard from '../components/ShopProfileCard.jsx';
 
 function getItemName(item, lang) {
   if (lang === 'mr') return item.marathi;
@@ -13,7 +14,7 @@ function getItemName(item, lang) {
   return item.english;
 }
 
-export default function PricesScreen({ lang, store, setStore, billing }) {
+export default function PricesScreen({ lang, store, setStore, billing, openShopProfile = false }) {
   const t = getStrings(lang);
   const items = getCatalogueItems(store);
   const [editingId, setEditingId] = useState(null);
@@ -62,6 +63,13 @@ export default function PricesScreen({ lang, store, setStore, billing }) {
         <p className="text-[20px] text-slate-700">{t.prices.subtitle}</p>
         <p className="text-[20px] font-bold text-slate-950">{t.prices.voiceHint}</p>
       </div>
+
+      <ShopProfileCard
+        lang={lang}
+        store={store}
+        setStore={setStore}
+        defaultOpen={openShopProfile}
+      />
 
       {hasMic && (
         <HoldToTalkButton

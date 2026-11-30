@@ -9,18 +9,21 @@ import { addItem, removeItem, applyFix, INITIAL_BILL } from '../logic/bill.js';
 import { findItem, isAmbiguous } from '../logic/matcher.js';
 import {
   createDialog, askAmbiguous, askLowConf, askBigNumber, askUnknownItem,
-  askCustomer, askRestockConfirm, askMissingPrice,
-  recordFailure, resetFailureCount, resolveDialog, clearDialog,
+  askPostConfirmPayment, askRestockConfirm, askMissingPrice, askPaymentConfirm,
+  matchExistingCustomer, recordFailure, resetFailureCount, resolveDialog, clearDialog,
+  POST_CONFIRM_STATES,
 } from '../logic/dialog.js';
 import {
   getCatalogueItems, recordSale, assignSalePayment,
   restockItem, updateItemPrice, addCustomItemToStore,
-  recordChoicePreference, getTodaySummary,
+  recordChoicePreference, getTodaySummary, getCustomerBuyAgain,
+  recordUdhaarPayment, getCashBook, findCustomerKey,
 } from '../store.js';
+import { buildReceiptLink, buildShareMessage } from '../logic/receipt.js';
 import { getStrings } from '../i18n.js';
-import { hasSpeechSupport, isMicAvailable, transcribe } from '../voice/transcribe.js';
+import { hasSpeechSupport, isMicAvailable, transcribe, listenAuto } from '../voice/transcribe.js';
 import { fetchApiStatus, recordApiCode } from '../voice/apiStatus.js';
-import { speak } from '../voice/speak.js';
+import { speak, cancelSpeech } from '../voice/speak.js';
 
 function entryFromCatItem(catItem, qty, unit) {
   return {
@@ -35,13 +38,12 @@ function entryFromCatItem(catItem, qty, unit) {
   };
 }
 
-function buildWhatsAppUrl(phone, sale) {
-  const normalizedPhone = phone.length === 10 ? `91${phone}` : phone;
-  const lines = (sale?.items || []).map(
-    (it) => `${it.name} (${it.qty} ${it.unit}) - ₹${it.subtotal}`
-  );
-  const msg = `BolBill Receipt\n${lines.join('\n')}\nTotal: ₹${sale?.total ?? 0}`;
-  return `https://wa.me/${normalizedPhone}?text=${encodeURIComponent(msg)}`;
+export { buildShareMessage };
+
+function buildWhatsAppUrl(phone, message) {
+  const digits = (phone || '').replace(/\D/g, '');
+  const normalizedPhone = digits.length === 10 ? `91${digits}` : digits;
+  return `https://wa.me/${normalizedPhone}?text=${encodeURIComponent(message)}`;
 }
 
 const LLM_COUNTER_KEY = 'bolbill_llm_counter';
@@ -117,11 +119,14 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
   const [pendingQuestion, setPendingQuestion] = useState(null);
   const [showTapGrid, setShowTapGrid] = useState(false);
   const [whatsappUrl, setWhatsappUrl] = useState('');
+  const [shareInfo, setShareInfo] = useState(null);
   const [demoIndex, setDemoIndex] = useState(0);
 
   const lastItemRef = useRef(null);
   const stopRecRef = useRef(null);
   const pressStartRef = useRef(0);
+  const speakEpochRef = useRef(0);
+  const handleTextRef = useRef(null);
   const billRef = useRef(INITIAL_BILL);
   const prevBillRef = useRef(null);
   const dialogRef = useRef(createDialog());
@@ -143,13 +148,64 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     dialogRef.current = next;
   }, []);
 
-  const sayAndShow = useCallback((text) => {
+  const cancelListening = useCallback(() => {
+    if (stopRecRef.current) {
+      stopRecRef.current(true);
+      stopRecRef.current = null;
+    }
+    setIsListening(false);
+  }, []);
+
+  const sayAndShow = useCallback((text, { autoListenAfter = false } = {}) => {
     if (!text) return;
+    speakEpochRef.current += 1;
+    const epoch = speakEpochRef.current;
+
+    // Never listen while speech is playing
+    cancelListening();
+
     speak(text, lang).then(({ usedFallback }) => {
+      if (speakEpochRef.current !== epoch) return;
       if (usedFallback) setSpokenFallbackText(text);
       else setSpokenFallbackText('');
+
+      if (!autoListenAfter) return;
+      const curPending = dialogRef.current?.pending;
+      if (!curPending || !POST_CONFIRM_STATES.has(curPending)) return;
+
+      stopRecRef.current = listenAuto(lang, {
+        timeoutMs: 8000,
+        onStart: () => {
+          if (speakEpochRef.current === epoch) setIsListening(true);
+        },
+        onInterim: (interim) => {
+          if (speakEpochRef.current === epoch && interim) setHeardText(interim);
+        },
+        onNotice: (notice) => {
+          if (speakEpochRef.current === epoch && notice) setInfoMsg(notice);
+        },
+        onResult: (heard) => {
+          stopRecRef.current = null;
+          setIsListening(false);
+          if (speakEpochRef.current !== epoch) return;
+          if (heard && handleTextRef.current) {
+            handleTextRef.current(heard);
+          }
+        },
+        onTimeout: () => {
+          // 8s silence — stop listening cleanly and keep tap buttons visible
+          stopRecRef.current = null;
+          setIsListening(false);
+        },
+        onError: (errMsg) => {
+          stopRecRef.current = null;
+          setIsListening(false);
+          setHasMic(isMicAvailable());
+          if (errMsg) setStatusMsg(errMsg);
+        },
+      });
     });
-  }, [lang]);
+  }, [lang, cancelListening]);
 
   const confirmBill = useCallback(() => {
     const activeBill = billRef.current;
@@ -166,14 +222,30 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     lastItemRef.current = null;
     prevBillRef.current = null;
 
-    const t = getStrings(lang);
-    const { state: ds, response } = askCustomer(clearDialog(dialogRef.current), sale);
+    const knownCustomers = Object.keys(nextStore.udhaarLedger || {});
+    const { state: ds, response } = askPostConfirmPayment(
+      clearDialog(dialogRef.current),
+      sale,
+      knownCustomers
+    );
     updateDialog(ds);
-    setPendingQuestion(response);
-    setInfoMsg(`${t.spoken.billConfirmed} ₹${sale.total}`);
-    sayAndShow(`${t.spoken.billConfirmed} ${t.spoken.askCustomerName}`);
+    setPendingQuestion({
+      ...response,
+      paymentMode: ds.paymentMode,
+      knownCustomers: ds.knownCustomers,
+    });
+    setInfoMsg(`${getStrings(lang).spoken.billConfirmed} ₹${sale.total}`);
+    sayAndShow(response.question, { autoListenAfter: true });
     return sale;
   }, [lang, setStore, updateBill, updateDialog, sayAndShow]);
+
+  const readCashTotalAloud = useCallback((targetStore = storeRef.current) => {
+    const cashBook = getCashBook(targetStore);
+    const text = `आज कुल ${spokenTotal(cashBook.cashIn)} कैश आया।`;
+    setInfoMsg(`Cash In: ₹${cashBook.cashIn}`);
+    sayAndShow(text);
+    return text;
+  }, [sayAndShow]);
 
   const readSummaryAloud = useCallback((targetStore = storeRef.current) => {
     const t = getStrings(lang);
@@ -195,10 +267,15 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     const { isDemo = false } = options;
     if (!text?.trim()) return;
 
+    speakEpochRef.current += 1;
+    cancelSpeech();
+    cancelListening();
+
     setHeardText(text);
     setStatusMsg('');
     setInfoMsg('');
     setWhatsappUrl('');
+    setShareInfo(null);
     setSpokenFallbackText('');
 
     const curCatalogue = getCatalogueItems(storeRef.current);
@@ -209,14 +286,43 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
       const resolution = resolveDialog(curDialog, text);
 
       if (resolution.handled) {
+        if (resolution.action === 'repeat') {
+          sayAndShow(resolution.spokenReply, {
+            autoListenAfter: POST_CONFIRM_STATES.has(curDialog.pending),
+          });
+          return;
+        }
+
         if (resolution._nextState) {
-          updateDialog(resolution._nextState);
+          if (resolution.action === 'set_payment_mode' && resolution.payload) {
+            const { sale, paymentMode } = resolution.payload;
+            const nextStore = assignSalePayment(storeRef.current, sale.id, { paymentMode });
+            setStore(nextStore);
+            storeRef.current = nextStore;
+          }
+          if (resolution.action === 'save_customer' && resolution.payload) {
+            const { sale, paymentMode, customer } = resolution.payload;
+            const nextStore = assignSalePayment(storeRef.current, sale.id, { paymentMode, customer });
+            setStore(nextStore);
+            storeRef.current = nextStore;
+            setInfoMsg(paymentMode === 'udhaar' ? `${customer}: +₹${sale.total}` : customer);
+          }
+
+          const ns = resolution._nextState;
+          updateDialog(ns);
           setPendingQuestion({
-            questionType: resolution._nextState.pending,
+            questionType: ns.pending,
             question: resolution.spokenReply,
             candidates: [],
+            paymentMode: ns.paymentMode,
+            matchedCustomer: ns.matchedCustomer,
+            knownCustomers: ns.knownCustomers,
+            phone: ns.phone,
+            handsFree: POST_CONFIRM_STATES.has(ns.pending),
           });
-          sayAndShow(resolution.spokenReply);
+          sayAndShow(resolution.spokenReply, {
+            autoListenAfter: POST_CONFIRM_STATES.has(ns.pending),
+          });
           return;
         }
 
@@ -300,45 +406,74 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
           return;
         }
 
-        if (resolution.action === 'confirm_cash' && resolution.payload) {
-          const nextStore = assignSalePayment(storeRef.current, resolution.payload.id, {
-            paymentMode: 'cash',
-          });
-          setStore(nextStore);
-          storeRef.current = nextStore;
-          setInfoMsg(resolution.spokenReply);
-          sayAndShow(resolution.spokenReply);
-          return;
-        }
-
-        if (resolution.action === 'confirm_udhaar' && resolution.payload) {
-          const { sale, customer } = resolution.payload;
+        if (resolution.action === 'share_bill' && resolution.payload) {
+          const { phone, sale, customer } = resolution.payload;
+          const finalMode = curDialog.paymentMode || sale.paymentMode || 'cash';
+          const finalCustomer = customer ?? curDialog.customer ?? null;
           const nextStore = assignSalePayment(storeRef.current, sale.id, {
-            paymentMode: 'udhaar',
-            customer,
-          });
-          setStore(nextStore);
-          storeRef.current = nextStore;
-          setInfoMsg(`${customer}: +₹${sale.total}`);
-          sayAndShow(resolution.spokenReply);
-          return;
-        }
-
-        if (resolution.action === 'open_whatsapp' && resolution.payload) {
-          const { phone, sale } = resolution.payload;
-          const nextStore = assignSalePayment(storeRef.current, sale.id, {
-            paymentMode: 'cash',
+            paymentMode: finalMode,
+            customer: finalCustomer,
             phone,
           });
           setStore(nextStore);
           storeRef.current = nextStore;
-          const url = buildWhatsAppUrl(phone, sale);
+
+          const latestSale = nextStore.salesLog.find((s) => s.id === sale.id) || {
+            ...sale,
+            paymentMode: finalMode,
+            customer: finalCustomer,
+            phone,
+          };
+          const buyAgain = getCustomerBuyAgain(
+            nextStore,
+            finalCustomer,
+            latestSale.id,
+            (latestSale.items || []).map((i) => i.id),
+            lang
+          );
+          const shareOpts = { shopProfile: nextStore.shopProfile, lang, buyAgain };
+          const link = buildReceiptLink(latestSale, finalCustomer, shareOpts);
+          const message = buildShareMessage(latestSale, finalCustomer, { ...shareOpts, link });
+          const url = buildWhatsAppUrl(phone, message);
+
           setWhatsappUrl(url);
+          setShareInfo({ link, message, shopName: nextStore.shopProfile?.shopName || 'My Kirana Store' });
+          updateBill(INITIAL_BILL);
           setInfoMsg(`WhatsApp: ${phone}`);
           sayAndShow(resolution.spokenReply);
           if (typeof window !== 'undefined' && window.open) {
             window.open(url, '_blank', 'noopener,noreferrer');
           }
+          return;
+        }
+
+        if (resolution.action === 'finish_post_confirm' || resolution.action === 'cancel_post_confirm') {
+          const targetSale = resolution.payload;
+          if (targetSale) {
+            const latestSale = storeRef.current.salesLog.find((s) => s.id === targetSale.id) || targetSale;
+            const finalCustomer = latestSale.customer ?? curDialog.customer ?? null;
+            const buyAgain = getCustomerBuyAgain(
+              storeRef.current,
+              finalCustomer,
+              latestSale.id,
+              (latestSale.items || []).map((i) => i.id),
+              lang
+            );
+            const shareOpts = { shopProfile: storeRef.current.shopProfile, lang, buyAgain };
+            const link = buildReceiptLink(latestSale, finalCustomer, shareOpts);
+            const message = buildShareMessage(latestSale, finalCustomer, { ...shareOpts, link });
+            setShareInfo({ link, message, shopName: storeRef.current.shopProfile?.shopName || 'My Kirana Store' });
+          }
+          updateBill(INITIAL_BILL);
+          setInfoMsg(resolution.spokenReply);
+          sayAndShow(resolution.spokenReply);
+          return;
+        }
+
+        if (resolution.action === 'retry') {
+          sayAndShow(resolution.spokenReply, {
+            autoListenAfter: POST_CONFIRM_STATES.has(curDialog.pending),
+          });
           return;
         }
 
@@ -348,6 +483,20 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
           setStore(nextStore);
           storeRef.current = nextStore;
           setInfoMsg(`${item.english}: +${qty} ${item.unit} (${newStock})`);
+          sayAndShow(resolution.spokenReply);
+          return;
+        }
+
+        if (resolution.action === 'confirm_payment_received' && resolution.payload) {
+          const { customer, amount } = resolution.payload;
+          const { store: nextStore, remainingDue, customerKey } = recordUdhaarPayment(
+            storeRef.current,
+            customer,
+            amount
+          );
+          setStore(nextStore);
+          storeRef.current = nextStore;
+          setInfoMsg(`${customerKey}: -₹${amount} (बाकी ₹${remainingDue})`);
           sayAndShow(resolution.spokenReply);
           return;
         }
@@ -418,10 +567,28 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
       return;
     }
 
-    // 6. Summary intent ("Aaj ka hisaab")
+    // 6. Summary intent ("Aaj ka hisaab" / "आज कितना कैश आया")
     if (parsed.intent === 'summary') {
-      readSummaryAloud(storeRef.current);
-      if (onOpenSummary) onOpenSummary();
+      if (parsed.summary_type === 'cash') {
+        readCashTotalAloud(storeRef.current);
+        if (onOpenSummary) onOpenSummary('cashbook');
+      } else {
+        readSummaryAloud(storeRef.current);
+        if (onOpenSummary) onOpenSummary('hisaab');
+      }
+      return;
+    }
+
+    // 6b. Udhaar repayment received ("Ramesh ne 200 diye")
+    if (parsed.intent === 'payment_received' && parsed.customer && parsed.amount > 0) {
+      const ledger = storeRef.current.udhaarLedger || {};
+      const known = Object.keys(ledger);
+      const matched = matchExistingCustomer(parsed.customer, known) || findCustomerKey(ledger, parsed.customer);
+      const currentDue = Number(ledger[matched]) || 0;
+      const { state: ds, response } = askPaymentConfirm(curDialog, matched, parsed.amount, currentDue);
+      updateDialog(ds);
+      setPendingQuestion(response);
+      sayAndShow(response.question);
       return;
     }
 
@@ -582,7 +749,9 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
         sayAndShow(fixed.total > 0 ? spokenTotal(fixed.total) : 'सामान हटाया गया।');
       }
     }
-  }, [lang, setStore, updateBill, updateDialog, sayAndShow, confirmBill, readSummaryAloud, onOpenSummary]);
+  }, [lang, setStore, updateBill, updateDialog, sayAndShow, cancelListening, confirmBill, readSummaryAloud, readCashTotalAloud, onOpenSummary]);
+
+  handleTextRef.current = handleText;
 
   const selectFromTapGrid = useCallback((catItem) => {
     setShowTapGrid(false);
@@ -614,6 +783,8 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
 
   const startListening = useCallback(() => {
     if (stopRecRef.current || isListening) return;
+    speakEpochRef.current += 1;
+    cancelSpeech();
     pressStartRef.current = Date.now();
     setStatusMsg('');
 
@@ -673,19 +844,47 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
   }, [demoIndex, handleText, updateDialog]);
 
   const resetBill = useCallback(() => {
+    speakEpochRef.current += 1;
+    cancelSpeech();
+    cancelListening();
     updateBill(INITIAL_BILL);
     prevBillRef.current = null;
     setHeardText('');
     setStatusMsg('');
     setInfoMsg('');
     setWhatsappUrl('');
+    setShareInfo(null);
     setSpokenFallbackText('');
     setPendingQuestion(null);
     setShowTapGrid(false);
     updateDialog(createDialog());
     lastItemRef.current = null;
     setDemoIndex(0);
-  }, [updateBill, updateDialog]);
+  }, [updateBill, updateDialog, cancelListening]);
+
+  const shareReceipt = useCallback(async () => {
+    if (!shareInfo) return;
+    if (typeof navigator !== 'undefined' && navigator.share) {
+      try {
+        await navigator.share({
+          title: shareInfo.shopName,
+          text: shareInfo.message,
+          url: shareInfo.link,
+        });
+        return;
+      } catch {
+        // fallback to clipboard
+      }
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(shareInfo.link);
+        setInfoMsg(lang === 'mr' ? 'पावती लिंक कॉपी झाली!' : lang === 'hi' ? 'रसीद लिंक कॉपी हो गई!' : 'Receipt link copied!');
+      } catch {
+        setInfoMsg(shareInfo.link);
+      }
+    }
+  }, [shareInfo, lang]);
 
   return {
     bill,
@@ -698,6 +897,8 @@ export function useBilling({ lang, store, setStore, onOpenSummary }) {
     pendingQuestion,
     showTapGrid,
     whatsappUrl,
+    shareInfo,
+    shareReceipt,
     demoStepLabel: `Demo ${demoIndex}/${DEMO_SENTENCES.length}`,
     handleText,
     confirmBill,
