@@ -2,6 +2,12 @@
 
 Voice-first billing, stock, and udhaar ledger web app prototype for Indian kirana shops. Works in Hindi, Marathi, and Hinglish, with an offline rule-based parser, localStorage persistence, and optional cloud AI/speech upgrades.
 
+## Demo video
+
+[![BolBill Demo Video](https://img.youtube.com/vi/cvRpTpBNhF8/hqdefault.jpg)](https://youtu.be/cvRpTpBNhF8?si=Zs_xT-rRAarSH-Ha)
+
+[Watch the demo video on YouTube](https://youtu.be/cvRpTpBNhF8?si=Zs_xT-rRAarSH-Ha)
+
 ## One-command Docker run
 
 From a fresh clone (no `.env` file or API keys needed):
